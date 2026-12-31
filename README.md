@@ -44,10 +44,50 @@ python app.py
 
 ## 升级与验证
 
-- 升级前停服并备份整个 `data/` 目录，安装新版依赖。首次启动会启用 SQLite WAL 并为每个学生和作业建立唯一索引。旧库中同一学生同一作业有多条记录时，按提交时间、记录 ID 降序保留第一条，其余移入 `submission_history`，不删除对应文件。不同作业已被旧版覆盖的同名文件需要从原始备份恢复。
+- 升级前停服并备份整个 `data/` 目录，安装新版依赖。首次启动会为每个学生和作业建立唯一索引。旧库中同一学生同一作业有多条记录时，按提交时间、记录 ID 降序保留第一条，其余移入 `submission_history`，不删除对应文件。不同作业已被旧版覆盖的同名文件需要从原始备份恢复。
 - 生产环境请设置固定的 `SECRET_KEY` 并及时修改初始密码。未配置密钥时，系统在持久化数据目录生成 `.secret_key`。可用 `HOMEWORK_DATA_DIR` 指定目录。切换密钥会使旧登录失效。
-- 邮箱功能使用 `GMAIL_USER` 和 `GMAIL_PASS`。验证码每个账号每 60 秒可发送一次，5 分钟内有效，最多试错 5 次。验证时填写新密码。截止提醒由访问触发，每 15 分钟检查一次，发送失败后可再次尝试。
+- 邮箱功能使用 `GMAIL_USER` 和 `GMAIL_PASS`。验证码每个账号每 60 秒可发送一次，5 分钟内有效，最多试错 5 次。验证时填写新密码。截止提醒默认由独立任务触发，发送失败后下次运行可重试。
 - 所有 POST 表单均需要 CSRF 令牌，异步请求使用 `X-CSRFToken`。作业打包也改为 POST。系统只能确认压缩包生成成功，清空前请核对本地下载文件是否完整。
 - Word 关键词检查按块读取，单次扫描最多处理前 64 MiB 文本或原始数据。未命中时学生可按提示确认继续。
 - 运行 `python -m unittest -v` 使用临时数据库和模拟邮件服务进行回归测试。
 - 模板样式已提交到 `static/tailwind.css`。修改样式后在仓库根目录运行 `npx --yes tailwindcss@3.4.17 --content "./templates/**/*.html,./app.py" --minify -o static/tailwind.css`，部署无需 Node.js。
+
+## PythonAnywhere 升级
+
+新版本默认使用 SQLite 的 DELETE 回滚日志模式并等待数据库锁最多 15 秒。DELETE 指事务完成后移除回滚日志，保留数据库和用户记录。首次启动会尝试将旧版 WAL 数据库切回该模式。PythonAnywhere 上无需设置 `HOMEWORK_SQLITE_JOURNAL` 或 `HOMEWORK_REMINDER_THREAD`。仅在支持 WAL 的本地磁盘和支持后台线程的部署中，才考虑像 `render.yaml` 一样显式启用这两个选项。
+
+1. 避开交作业高峰，暂停定时任务、停止网站写入，关闭其他 SQLite 连接。若已运行过 WAL 版本，切换前尤其要确保旧 Web 进程已释放数据库。不要手动删除 `-wal`、`-shm` 或 `-journal` 文件。
+2. 备份整个数据目录，包括隐藏文件，并保留在仓库和公开静态目录之外。先确认账户剩余配额，空间不足时下载到本地。下面以默认路径为例，如设置了 `HOMEWORK_DATA_DIR`，请备份实际目录。
+3. 在 Bash Console 中进入项目并激活 **Web** 页列出的虚拟环境。没有虚拟环境时，使用与 Web 应用相同版本的 Python，安装依赖时加 `--user`。
+
+```bash
+cd ~/mini-homework
+git status --short
+du -sh data
+# 确认路径和剩余配额后执行，备份失败时先停止升级
+cp -a data "$HOME/homework_backup_$(date +%Y%m%d_%H%M%S)"
+git pull --ff-only origin master
+python -m pip install -r requirements.txt
+python -m unittest -v
+```
+
+4. 保持原 WSGI 的 `from app import app as application` 和原有环境变量。若 **Web → Static files** 已映射 `/static/`，确认目录指向本仓库的 `static/`。无映射时可由 Flask 提供静态文件。
+5. 在 **Web** 页点 **Reload**。刷新旧页面以获取新的 CSRF 令牌，核对样式、登录、历史名单和文件下载。若出现 `database is locked`，先停止其他访问该库的进程，再重新加载。启动报错请查看 **Web → Error log**。
+
+### 截止提醒
+
+密码重置验证码随请求发送，无需定时任务。作业截止提醒只检查未来 6 小时内截止的作业。Web 请求默认不再启动提醒线程。没有定时任务时可手动在项目目录运行以下命令，它会实际发送符合条件的提醒。
+
+```bash
+python -m flask --app app send-reminders
+```
+
+任务进程需要单独配置 `GMAIL_USER` 和 `GMAIL_PASS`，如自定义了数据目录，还需使用与网站相同的绝对路径。仅写在 WSGI 文件中的变量不会自动传给 Bash。可将 `export` 语句放入仓库外、仅自己可读的 `~/.homework-env` 文件（权限 600），不要把密码写进任务命令或 Git。
+
+若 **Tasks** 支持每小时任务，建议每小时执行一次。示例中的虚拟环境名和项目路径需按实际情况调整。
+
+```bash
+cd ~/mini-homework && source ~/.homework-env && ~/.virtualenvs/myenv/bin/python -m flask --app app send-reminders
+```
+
+若仅支持每天一次，运行时间需落在作业截止前 6 小时内，其他时间段的作业可能收不到提醒。维护期间跳过发送，失败时可检查任务日志后重新运行。参见 [PythonAnywhere 定时任务](https://help.pythonanywhere.com/pages/ScheduledTasks/) 和 [Web 应用后台任务限制](https://help.pythonanywhere.com/pages/AsyncInWebApps/)。

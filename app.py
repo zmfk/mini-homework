@@ -13,6 +13,7 @@ from email.header import Header
 from email.mime.text import MIMEText
 from functools import wraps
 
+import click
 import openpyxl
 import requests
 from flask import (
@@ -213,11 +214,25 @@ def system_config():
 def inject_sys_config():
     return dict(sys_config=g.get('sys_config'))
 
+
+@app.cli.command("send-reminders")
+def send_reminders():
+    """Check upcoming deadlines once, outside the web worker."""
+    if not os.getenv("GMAIL_USER") or not os.getenv("GMAIL_PASS"):
+        raise click.ClickException("请给任务进程配置 GMAIL_USER 和 GMAIL_PASS。")
+    if not check_and_send_reminders(app):
+        raise click.ClickException("部分提醒未完成，请检查邮件服务并稍后重试。")
+    click.echo("提醒检查完成。")
+
+
 _last_reminder_check = 0
 
 @app.before_request
 def lazy_check_reminders():
     global _last_reminder_check
+    # PythonAnywhere WSGI does not support background threads.
+    if os.getenv('HOMEWORK_REMINDER_THREAD') != '1':
+        return
     if request.endpoint == 'static' or app.testing or not (os.getenv('GMAIL_USER') and os.getenv('GMAIL_PASS')):
         return
         

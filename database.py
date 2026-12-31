@@ -31,16 +31,33 @@ def secret_key(directory):
 
 def configure_sqlite(connection, record):
     connection.execute("PRAGMA busy_timeout=15000")
-    connection.execute("PRAGMA journal_mode=WAL")
+
+
+def ensure_journal_mode(path):
+    # WAL persists in the database header. Older deployments may need to switch
+    # back once, before the pool opens any connections on network storage.
+    mode = os.getenv("HOMEWORK_SQLITE_JOURNAL", "DELETE").strip().upper()
+    if mode not in {"DELETE", "WAL"}:
+        raise ValueError("HOMEWORK_SQLITE_JOURNAL must be DELETE or WAL")
+    conn = sqlite3.connect(path, timeout=15)
+    try:
+        current = conn.execute("PRAGMA journal_mode").fetchone()[0].upper()
+        if current != mode:
+            actual = conn.execute("PRAGMA journal_mode=" + mode).fetchone()[0].upper()
+            if actual != mode:
+                raise RuntimeError(f"SQLite journal mode is {actual}, expected {mode}")
+    finally:
+        conn.close()
 
 
 def initialize(DATA_DIR):
+    db_path = os.path.join(DATA_DIR, "database.db")
+    ensure_journal_mode(db_path)
     event.listen(db.engine, "connect", configure_sqlite)
     db.create_all()
 
-    db_path = os.path.join(DATA_DIR, "database.db")
     if os.path.exists(db_path):
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=15)
         cursor = conn.cursor()
         cursor.execute("BEGIN IMMEDIATE")
 

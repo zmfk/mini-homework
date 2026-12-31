@@ -1,6 +1,7 @@
 import io
 import os
 import re
+import sqlite3
 import tempfile
 import unittest
 import zipfile
@@ -13,9 +14,9 @@ from sqlalchemy import event
 from werkzeug.security import check_password_hash
 
 workspace = tempfile.TemporaryDirectory()
-with patch.dict(os.environ, HOMEWORK_DATA_DIR=workspace.name):
+with patch.dict(os.environ, HOMEWORK_DATA_DIR=workspace.name, HOMEWORK_SQLITE_JOURNAL="DELETE"):
     import app as web
-    from database import initialize, secret_key
+    from database import ensure_journal_mode, initialize, secret_key
     from files import inspect_word
     from models import Assignment, ResetChallenge, Submission, User, db, get_bj_time
 
@@ -52,7 +53,13 @@ def upload(c, aid=1, body=b"pdf"):
 
 class Homework(unittest.TestCase):
     def setUp(self):
-        self.env = patch.dict(os.environ, PA_TOKEN="", GMAIL_USER="n@example.org", GMAIL_PASS="test")
+        self.env = patch.dict(
+            os.environ,
+            PA_TOKEN="",
+            GMAIL_USER="n@example.org",
+            GMAIL_PASS="test",
+            HOMEWORK_SQLITE_JOURNAL="DELETE",
+        )
         self.env.start()
         self.addCleanup(self.env.stop)
         for path in uploads.iterdir():
@@ -323,7 +330,60 @@ class Homework(unittest.TestCase):
             self.assertEqual(
                 db.session.execute(db.text("SELECT file_name FROM submission_history")).scalar(), "old"
             )
-            self.assertEqual(db.session.execute(db.text("PRAGMA journal_mode")).scalar(), "wal")
+            self.assertEqual(db.session.execute(db.text("PRAGMA journal_mode")).scalar(), "delete")
+            self.assertEqual(db.session.execute(db.text("PRAGMA busy_timeout")).scalar(), 15000)
+
+    def test_journal_transition(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.db"
+            with patch.dict(os.environ, HOMEWORK_SQLITE_JOURNAL="WAL"):
+                ensure_journal_mode(path)
+            conn = sqlite3.connect(path)
+            try:
+                self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+                conn.execute("CREATE TABLE sample (name TEXT)")
+                conn.execute("INSERT INTO sample VALUES ('saved')")
+                conn.commit()
+            finally:
+                conn.close()
+            with patch.dict(os.environ, clear=True):
+                ensure_journal_mode(path)
+                ensure_journal_mode(path)
+            conn = sqlite3.connect(path)
+            try:
+                self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+                self.assertEqual(conn.execute("SELECT name FROM sample").fetchone()[0], "saved")
+                self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            finally:
+                conn.close()
+
+    def test_default_wsgi_no_thread(self):
+        with (
+            patch.dict(os.environ),
+            patch.dict(app.config, TESTING=False),
+            patch("app.threading.Thread") as thread,
+        ):
+            os.environ.pop("HOMEWORK_REMINDER_THREAD", None)
+            self.assertEqual(app.test_client().get("/login").status_code, 200)
+            thread.assert_not_called()
+
+    def test_reminder_command(self):
+        runner = app.test_cli_runner()
+        with patch.dict(os.environ, GMAIL_PASS=""):
+            self.assertNotEqual(runner.invoke(args=["send-reminders"]).exit_code, 0)
+        with patch("reminders.send_aggregated_reminder_email", side_effect=[True, False, True]) as send:
+            self.assertNotEqual(runner.invoke(args=["send-reminders"]).exit_code, 0)
+            self.assertEqual(runner.invoke(args=["send-reminders"]).exit_code, 0)
+            self.assertEqual(runner.invoke(args=["send-reminders"]).exit_code, 0)
+            self.assertEqual(send.call_count, 3)
+
+    def test_reminder_maintenance(self):
+        with app.app_context():
+            db.session.add(web.SystemConfig(is_maintenance=True))
+            db.session.commit()
+        with patch("reminders.send_aggregated_reminder_email") as send:
+            self.assertEqual(app.test_cli_runner().invoke(args=["send-reminders"]).exit_code, 0)
+            send.assert_not_called()
 
     def test_errors(self):
         c = client(1)

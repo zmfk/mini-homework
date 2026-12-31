@@ -7,7 +7,15 @@ from email.mime.text import MIMEText
 
 from sqlalchemy.dialects.sqlite import insert
 
-from models import Assignment, ReminderDelivery, Submission, User, db, get_bj_time
+from models import (
+    Assignment,
+    ReminderDelivery,
+    Submission,
+    SystemConfig,
+    User,
+    db,
+    get_bj_time,
+)
 
 
 def send_aggregated_reminder_email(to_email, student_name, assignments):
@@ -42,6 +50,10 @@ def send_aggregated_reminder_email(to_email, student_name, assignments):
 def check_and_send_reminders(app):
     with app.app_context():
         now = get_bj_time()
+        config = SystemConfig.query.first()
+        if config and config.is_maintenance and (not config.end_time or now <= config.end_time):
+            app.logger.info("维护中，跳过本轮提醒")
+            return True
         tasks = Assignment.query.filter(
             Assignment.deadline <= now + timedelta(hours=6),
             Assignment.deadline > now,
@@ -51,7 +63,7 @@ def check_and_send_reminders(app):
             Assignment.is_archived.is_(False),
         ).all()
         if not tasks:
-            return
+            return True
         deadlines = {a.id: a.deadline for a in tasks}
         for task in tasks:
             db.session.expunge(task)
@@ -112,3 +124,4 @@ def check_and_send_reminders(app):
             if aid not in failed:
                 Assignment.query.filter_by(id=aid, deadline=deadline).update(dict(reminder_sent=True))
         db.session.commit()
+        return not failed

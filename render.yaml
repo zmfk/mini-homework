@@ -4,6 +4,11 @@ services:
     env: python
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn --threads 4 --timeout 300 app:app
+    envVars:
+      - key: HOMEWORK_SQLITE_JOURNAL
+        value: WAL
+      - key: HOMEWORK_REMINDER_THREAD
+        value: "1"
     disk:
       name: data
       mountPath: /opt/render/project/src/data
