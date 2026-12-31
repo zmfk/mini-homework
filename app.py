@@ -732,6 +732,8 @@ def admin():
         invalid_count = 0 
         
         for line in lines:
+            # 兼容从带反斜杠换行的文本中粘贴名单，保留空列。
+            line = line.rstrip(' ').removesuffix('\\')
             line_str = line.strip()
             if not line_str or '学号' in line_str or '姓名' in line_str:
                 continue
@@ -745,9 +747,9 @@ def admin():
 
             # 旧名单第 4 列是邮箱或 QQ，第 5 列可为角色。
             fourth = parts[3] if len(parts) >= 4 else ''
-            fifth = parts[4] if len(parts) >= 5 else ''
             has_major = include_major or (
-                '@' not in fourth and not fourth.isdigit() and ('@' in fifth or fifth.isdigit())
+                bool(fourth) and '@' not in fourth and not fourth.isdigit()
+                and fourth.lower() not in ('admin', 'teacher', 'student')
             )
             if has_major and (not fourth or '@' in fourth or fourth.isdigit() or not all(parts[:3])):
                 invalid_count += 1
@@ -800,7 +802,7 @@ def admin():
         
         summary = f'新增 {count} 人，更新 {updated_count} 人，其中写入专业 {major_count} 人。'
         if invalid_count:
-            summary += f'跳过 {invalid_count} 行，请检查列顺序。仅提供专业时请勾选“第 4 列为专业”。'
+            summary += f'跳过 {invalid_count} 行，请检查列顺序。邮箱可留空。'
         flash(summary, 'success' if count or updated_count else 'error')
 
     if request.method == 'POST' and 'change_password' in request.form:
