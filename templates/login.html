@@ -58,10 +58,9 @@
                         <button type="button" id="send-code-btn" onclick="sendEmailCode()" class="bg-blue-100 text-blue-700 font-medium px-3 py-2 rounded-lg hover:bg-blue-200 text-sm whitespace-nowrap min-w-[100px]">获取验证码</button>
                     </div>
                 </div>
-                <input type="password" autocomplete="new-password" id="reset-password" placeholder="新密码（6 到 128 位）" class="w-full border border-gray-300 p-2 rounded-lg text-sm">
                 <div id="reset-msg" class="hidden text-sm p-2 rounded text-center"></div>
                 <button type="button" onclick="verifyEmailCode()" class="w-full bg-blue-600 text-white font-medium py-2 rounded-lg hover:bg-blue-700 transition-colors text-sm shadow-md">
-                    验证并重置密码
+                    验证并将密码重置为学号
                 </button>
             </div>
         </div>
@@ -202,7 +201,7 @@
         fetch('/api/verify_email_code', {
             method: 'POST',
             headers: { 'X-CSRFToken': '{{ csrf_token() }}', 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code, new_password: document.getElementById('reset-password').value })
+            body: JSON.stringify({ code })
         })
         .then(res => res.json())
         .then(data => {

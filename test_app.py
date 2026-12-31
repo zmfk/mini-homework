@@ -283,7 +283,7 @@ class Homework(unittest.TestCase):
             self.assertNotIn("223456", session.values())
 
         def attempt(code="223456"):
-            return c.post(verify, json=dict(code=code, new_password="newsecret")).json["success"]
+            return c.post(verify, json=dict(code=code)).json["success"]
 
         for _ in range(5):
             self.assertFalse(attempt("000000"))
@@ -296,7 +296,10 @@ class Homework(unittest.TestCase):
         self.assertTrue(attempt())
         self.assertFalse(attempt())
         with app.app_context():
-            self.assertTrue(check_password_hash(db.session.get(User, 3).password_hash, "newsecret"))
+            user = db.session.get(User, 3)
+            self.assertTrue(check_password_hash(user.password_hash, user.username))
+        self.assertNotIn(b'id="reset-password"', c.get("/login").data)
+        self.assertEqual(c.post("/login", data={"username": "3", "password": "3"}).status_code, 302)
 
     def test_reminders(self):
         with patch("reminders.send_aggregated_reminder_email", side_effect=[True, False, True]) as send:
@@ -385,19 +388,9 @@ class Homework(unittest.TestCase):
         self.assertEqual(smtp.return_value.sendmail.call_count, 2)
         smtp.return_value.close.assert_called_once()
 
-    def test_uptimerobot_batches(self):
+    def test_uptimerobot_aggregates_in_one_visit(self):
         c = app.test_client()
-        with (
-            patch("reminders.BATCH_SIZE", 1),
-            patch("reminders.time.time", return_value=5000) as clock,
-            patch("reminders.send_aggregated_reminder_email", return_value=True) as send,
-        ):
-            c.get("/", follow_redirects=True)
-            self.assertEqual(send.call_count, 1)
-            clock.return_value += 30
-            c.head("/")
-            self.assertEqual(send.call_count, 1)
-            clock.return_value += 270
+        with patch("reminders.send_aggregated_reminder_email", return_value=True) as send:
             c.get("/login", headers={"User-Agent": "UptimeRobot/2.0"})
             self.assertEqual(send.call_count, 2)
             self.assertEqual(
@@ -422,15 +415,8 @@ class Homework(unittest.TestCase):
                 )
             db.session.commit()
         c = app.test_client()
-        with (
-            patch("reminders.time.time", return_value=5000) as clock,
-            patch("reminders.send_aggregated_reminder_email", return_value=True) as send,
-        ):
-            for _ in range(13):
-                before = send.call_count
-                c.head("/", follow_redirects=True)
-                self.assertLessEqual(send.call_count - before, 10)
-                clock.return_value += 300
+        with patch("reminders.send_aggregated_reminder_email", return_value=True) as send:
+            c.head("/", follow_redirects=False)
             self.assertEqual(send.call_count, 102)
             self.assertEqual(len({call.args[0] for call in send.call_args_list}), 102)
             with app.app_context():

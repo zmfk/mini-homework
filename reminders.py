@@ -20,37 +20,28 @@ from models import (
 )
 
 POLL_SECONDS = 900
-BATCH_SIZE = 10
-BATCH_SECONDS = 8
 
 
 def poll_reminders(app):
-    """Claim one bounded batch. Never hold a database write lock during SMTP."""
+    """Claim one full reminder check. Never hold a database write lock during SMTP."""
     with app.app_context():
         now = int(time.time())
         slot = db.session.get(ReminderPoll, 1)
         if slot and slot.next_check > now:
             return
-        lease = now + 180
+        next_check = now + POLL_SECONDS
         claim = (
             insert(ReminderPoll)
-            .values(id=1, next_check=lease)
+            .values(id=1, next_check=next_check)
             .on_conflict_do_update(
-                index_elements=["id"], set_={"next_check": lease}, where=ReminderPoll.next_check <= now
+                index_elements=["id"], set_={"next_check": next_check}, where=ReminderPoll.next_check <= now
             )
         )
         acquired = db.session.execute(claim).rowcount
         db.session.commit()
         if not acquired:
             return
-        result = check_and_send_reminders(app, bounded=True)
-        # Continue unfinished batches on the next probe, without processing
-        # a redirect or simultaneous probes as separate batches.
-        delay = 60 if result is None else POLL_SECONDS
-        ReminderPoll.query.filter_by(id=1, next_check=lease).update(
-            {"next_check": now + delay}, synchronize_session=False
-        )
-        db.session.commit()
+        check_and_send_reminders(app, smtp_timeout=4)
 
 
 def send_aggregated_reminder_email(to_email, student_name, assignments, connect):
@@ -78,19 +69,16 @@ def send_aggregated_reminder_email(to_email, student_name, assignments, connect)
         print(f"[{get_bj_time()}] 发送提醒邮件给 {to_email} 失败: {e}")
 
 
-def check_and_send_reminders(app, *, bounded=False):
-    """Return success, failure, or None if the next probe must continue this batch."""
+def check_and_send_reminders(app, *, smtp_timeout=10):
+    """Attempt all eligible recipients with a per-operation SMTP timeout."""
     with app.app_context(), ExitStack() as stack:
         smtp = None
-        batch_start = int(time.time())
-        stop_at = time.monotonic() + BATCH_SECONDS
-        attempts = 0
 
         def connect():
             nonlocal smtp
             if smtp is None:
                 server = stack.enter_context(
-                    closing(smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=4 if bounded else 10))
+                    closing(smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=smtp_timeout))
                 )
                 server.login(os.environ["GMAIL_USER"], os.environ["GMAIL_PASS"])
                 smtp = server
@@ -149,8 +137,6 @@ def check_and_send_reminders(app, *, bounded=False):
                 if until > int(time.time()):
                     failed.add(aid)
                     continue
-                if bounded and not pending and (attempts >= BATCH_SIZE or time.monotonic() >= stop_at):
-                    return None
                 key = (aid, deadline, student.username)
                 # Claim each delivery independently. Expired leases survive worker crashes.
                 claim = (
@@ -173,12 +159,10 @@ def check_and_send_reminders(app, *, bounded=False):
             db.session.commit()
             if not pending:
                 continue
-            attempts += 1
             ok = bool(send_aggregated_reminder_email(student.email, student.name, pending, connect))
             if not ok:
                 stack.close()
                 smtp = None
-            retry_at = batch_start + POLL_SECONDS if bounded and not ok else 0
             for a in pending:
                 if not ok:
                     failed.add(a.id)
@@ -187,7 +171,7 @@ def check_and_send_reminders(app, *, bounded=False):
                     deadline=deadlines[a.id],
                     username=student.username,
                     claimed_until=lease,
-                ).update(dict(sent=ok, claimed_until=retry_at))
+                ).update(dict(sent=ok, claimed_until=0))
             db.session.commit()
         for aid, deadline in deadlines.items():
             if aid not in failed:

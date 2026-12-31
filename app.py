@@ -460,11 +460,8 @@ def api_send_email_code():
 @app.route('/api/verify_email_code', methods=['POST'])
 def api_verify_email_code():
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or not isinstance(data.get('code'), str) or not isinstance(data.get('new_password'), str):
-        return jsonify(success=False, message='请提供验证码和新密码'), 400
-    password = data['new_password'].strip()
-    if not 6 <= len(password) <= 128:
-        return jsonify(success=False, message='新密码长度必须为6到128位'), 400
+    if not isinstance(data, dict) or not isinstance(data.get('code'), str) or not data['code'].strip():
+        return jsonify(success=False, message='请提供验证码'), 400
     token = session.get('reset_token')
     usable = ResetChallenge.query.filter(ResetChallenge.token == token,
         ResetChallenge.issued > int(time.time()) - 300, ResetChallenge.attempts < 5)
@@ -475,12 +472,12 @@ def api_verify_email_code():
         db.session.commit()
         return jsonify(success=False, message='验证码错误'), 400
     user = db.get_or_404(User, challenge.user_id)
-    user.password_hash = generate_password_hash(password)
+    user.password_hash = generate_password_hash(user.username)
     db.session.delete(challenge)
     db.session.commit()
     session.pop('reset_token', None)
     log_action(user.username, "通过邮箱重置了密码", request)
-    return jsonify(success=True, message='密码已重置，请使用新密码登录。')
+    return jsonify(success=True, message='密码已重置为学号，请登录后及时修改密码。')
 
 
 def reset_digest(token, code):
