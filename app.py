@@ -121,6 +121,17 @@ class User(UserMixin, db.Model):
     email = db.Column(db.String(100), nullable=True)
     known_fingerprints = db.Column(db.String(255), nullable=True)
 
+    @property
+    def email_status(self):
+        if not self.email or not self.email.strip():
+            return 'missing'
+        if self.major and self.email.strip() == self.major.strip():
+            return 'major'
+        if not re.fullmatch(r'[^@\s\\]+@[^@\s\\.]+(?:\.[^@\s\\.]+)+', self.email):
+            return 'invalid'
+        return 'present'
+
+
 class Assignment(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     title = db.Column(db.String(100), nullable=False)

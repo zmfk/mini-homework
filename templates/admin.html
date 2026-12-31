@@ -454,20 +454,43 @@
                 <div class="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none">
                     <svg class="h-4 w-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
                 </div>
-                <input type="text" id="userSearchInput" placeholder="搜索姓名/学号/班级/专业..."
+                <input type="text" id="userSearchInput" placeholder="搜索姓名/学号/班级/专业{% if current_user.role == 'admin' %}/邮箱{% endif %}"
                        class="w-full pl-9 pr-3 py-1.5 text-sm border border-gray-200 rounded-lg focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 bg-gray-50 focus:bg-white transition-colors">
             </div>
             
+            {% if current_user.role == 'admin' %}
+            {% set missing = users|selectattr('email_status', 'equalto', 'missing')|list|length %}
+            {% set suspect = users|selectattr('email_status', 'in', ['major', 'invalid'])|list|length %}
+            <select id="emailFilter" aria-label="按邮箱状态筛选" class="w-full mb-3 py-1.5 px-2 text-xs rounded-lg border border-gray-200 bg-white text-gray-700">
+                <option value="">全部用户 · 疑似异常 {{ suspect }} · 未填邮箱 {{ missing }}</option>
+                <option value="suspect">疑似异常（{{ suspect }}）</option>
+                <option value="missing">未填邮箱（{{ missing }}）</option>
+                <option value="present">格式正常（{{ users|length - missing - suspect }}）</option>
+            </select>
+            {% endif %}
             <div class="overflow-y-auto pr-2 space-y-1 flex-grow custom-scrollbar" id="userListContainer">
                 {% for user in users %}
                 <div class="user-item flex flex-col p-2 hover:bg-gray-50 rounded-lg transition-colors border border-transparent hover:border-gray-100 gap-1.5" 
-                     data-search="{{ user.name|lower }} {{ user.username|lower }} {{ user.class_name|lower }} {{ (user.major or "")|lower }}">
+                     {% if current_user.role == 'admin' %}
+                     data-email-status="{{ 'suspect' if user.email_status in ['major', 'invalid'] else user.email_status }}"
+                     {% endif %}
+                     data-search="{{ user.name|lower }} {{ user.username|lower }} {{ user.class_name|lower }} {{ (user.major or "")|lower }}{% if current_user.role == 'admin' %} {{ (user.email or '')|lower }}{% endif %}">
                     <div class="text-sm flex justify-between items-start">
                         <div class="min-w-0 pr-2">
                             <p class="font-bold text-gray-900 truncate">{{ user.name }}</p>
                             <p class="text-[11px] text-gray-500 truncate">{{ user.username }} ({{ user.role }}) 
                                 <span class="text-indigo-500 font-medium ml-1">[{{ user.class_name }}] {{ user.major or ('未填专业' if user.role == 'student' else '') }}</span>
                             </p>
+                            {% if current_user.role == 'admin' %}
+                            {% if user.email_status == 'missing' %}
+                            <p class="mt-1 text-xs text-gray-500">未填邮箱</p>
+                            {% else %}
+                            <p class="mt-1 text-xs break-all {{ 'text-gray-700' if user.email_status == 'present' else 'text-red-700' }}">邮箱 {{ user.email }}</p>
+                            {% if user.email_status in ['major', 'invalid'] %}
+                            <p class="text-xs text-red-700 font-medium">{{ '邮箱与专业相同' if user.email_status == 'major' else '邮箱格式异常' }}</p>
+                            {% endif %}
+                            {% endif %}
+                            {% endif %}
                         </div>
                     </div>
                     
@@ -655,24 +678,24 @@
         const userItems = document.querySelectorAll('.user-item');
         const noResult = document.getElementById('noSearchResult');
 
-        searchInput.addEventListener('input', function() {
-            const keyword = this.value.toLowerCase().trim();
+        const emailFilter = document.getElementById('emailFilter');
+
+        function filterUsers() {
+            const keyword = searchInput.value.toLowerCase().trim();
+            const status = emailFilter?.value || '';
             let visibleCount = 0;
             userItems.forEach(item => {
-                const searchText = item.getAttribute('data-search');
-                if (searchText.includes(keyword)) {
-                    item.classList.remove('hidden');
-                    visibleCount++;
-                } else {
-                    item.classList.add('hidden');
-                }
+                const matches = item.dataset.search.includes(keyword)
+                    && (!status || item.dataset.emailStatus === status);
+                item.classList.toggle('hidden', !matches);
+                if (matches) visibleCount++;
             });
-            if (visibleCount === 0 && keyword !== '') {
-                noResult.classList.remove('hidden');
-            } else {
-                noResult.classList.add('hidden');
-            }
-        });
+            noResult.classList.toggle('hidden', visibleCount > 0);
+        }
+
+        searchInput.addEventListener('input', filterUsers);
+        emailFilter?.addEventListener('change', filterUsers);
+        filterUsers();
 
         toggleArchiveView(false);
 
