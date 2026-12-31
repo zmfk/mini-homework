@@ -12,7 +12,7 @@ import tempfile
 from email.mime.text import MIMEText
 from email.header import Header
 from datetime import datetime, timedelta
-from flask import Flask, render_template, request, redirect, url_for, flash, send_from_directory, send_file, jsonify, session, after_this_request
+from flask import Flask, Request, current_app, g, render_template, request, redirect, url_for, flash, send_from_directory, send_file, jsonify, session, after_this_request
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -42,6 +42,17 @@ app.config['MAX_CONTENT_LENGTH'] = 20 * MB
 app.config['DEFAULT_SUBMISSION_MB'] = 20
 app.config['MAX_SUBMISSION_MB'] = 100
 
+# Flask 3.0 的 max_content_length 只读，直接按路由提供请求上限。
+class HomeworkRequest(Request):
+    @property
+    def max_content_length(self):
+        if self.endpoint == 'student' and self.method == 'POST':
+            # 留出 multipart 表单开销，单文件大小在 student 中单独校验。
+            return (current_app.config['MAX_SUBMISSION_MB'] + 1) * MB
+        return super().max_content_length
+
+
+app.request_class = HomeworkRequest
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
 db = SQLAlchemy(app)
@@ -78,7 +89,12 @@ def read_upload_limit():
 
 @app.errorhandler(500)
 def internal_server_error(error):
-    return jsonify({"success": False, "message": "服务器处理文件时开小差了（可能文件损坏），请稍后再试或联系管理员。"}), 500
+    error_id = os.urandom(6).hex()
+    stage = g.get('upload_stage', '处理请求')
+    cause = getattr(error, 'original_exception', None) or error
+    app.logger.error("error_id=%s endpoint=%s stage=%s error=%s",
+                     error_id, request.endpoint, stage, type(cause).__name__, exc_info=cause)
+    return jsonify({"success": False, "message": f"服务器在{stage}时出错，请联系管理员。错误编号 {error_id}"}), 500
 # ==========================================
 
 def get_bj_time():
@@ -1337,10 +1353,10 @@ def student():
         return redirect(url_for('teacher'))
         
     if request.method == 'POST':
-        # 表单解析前预留 multipart 开销，解析后按实际文件字节数校验。
-        request.max_content_length = (app.config['MAX_SUBMISSION_MB'] + 1) * MB
+        g.upload_stage = '接收上传文件'
         assignment_id = request.form.get('assignment_id')
         file = request.files.get('file')
+        g.upload_stage = '读取作业设置'
         assignment = Assignment.query.get(assignment_id)
         force_submit = request.form.get('force_submit')
         
@@ -1353,7 +1369,9 @@ def student():
 
         ext = os.path.splitext(file.filename)[1].lower() if file else ''
         if ext in SUBMISSION_EXTENSIONS:
-            size = file.stream.seek(0, os.SEEK_END)
+            g.upload_stage = '校验文件'
+            file.stream.seek(0, os.SEEK_END)
+            size = file.stream.tell()
             file.stream.seek(0)
             if size > assignment.upload_limit_mb * MB:
                 return jsonify({"success": False, "message": f"本次作业的文件不能超过 {assignment.upload_limit_mb} MB。"}), 413
@@ -1381,11 +1399,10 @@ def student():
                 safe_title = safe_title.replace(char, '')
             filename = f"{current_user.username}_{current_user.name}_{safe_title}{ext}"
             
-            try:
-                file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
-            except Exception as e:
-                return jsonify({"success": False, "message": f"文件保存失败: {str(e)}"}), 500
-            
+            g.upload_stage = '保存作业文件'
+            file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
+
+            g.upload_stage = '更新提交记录'
             old_sub = Submission.query.filter_by(assignment_id=assignment_id, student_id=current_user.username).first()
             if old_sub:
                 old_path = os.path.join(app.config['UPLOAD_FOLDER'], old_sub.file_name)
