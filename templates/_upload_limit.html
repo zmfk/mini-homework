@@ -1,0 +1,16 @@
+{% if a is defined %}
+<details>
+    <summary class="cursor-pointer text-indigo-600">上传上限 · {{ a.upload_limit_mb }} MB</summary>
+    <form method="POST" action="{{ url_for('update_upload_limit', assignment_id=a.id) }}" class="mt-2 flex items-end gap-2">
+{% endif %}
+        <label class="block text-xs font-medium text-gray-700">
+            单个文件上限（MB）
+            <input type="number" name="upload_limit_mb" required min="1" max="{{ config.MAX_SUBMISSION_MB }}"
+                   value="{{ a.upload_limit_mb if a is defined else config.DEFAULT_SUBMISSION_MB }}"
+                   class="block mt-1 w-full px-3 py-2 text-sm border border-gray-300 rounded-lg bg-white">
+        </label>
+{% if a is defined %}
+        <button type="submit" class="bg-indigo-600 text-white px-3 py-2 rounded whitespace-nowrap">保存</button>
+    </form>
+</details>
+{% endif %}

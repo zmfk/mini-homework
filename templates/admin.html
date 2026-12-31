@@ -111,6 +111,7 @@
                         </datalist>
                     </div>
                     {% include '_naming_field.html' %}
+                    {% include '_upload_limit.html' %}
                     <div>
                         <label class="block text-xs font-medium text-gray-700 mb-1">防伪校验词（必含词）</label>
                         <input type="text" name="check_keyword" placeholder="如：ARP协议实验 (仅支持 doc/docx)" 
@@ -329,6 +330,7 @@
                                 <span class="text-gray-300 hidden sm:inline">|</span>
                                 
                                 {% include '_edit_naming.html' %}
+                                {% include '_upload_limit.html' %}
                                 <form method="POST" action="/admin/update_deadline/{{ a.id }}" class="inline-flex items-center space-x-1 bg-white px-1.5 py-0.5 rounded border border-gray-200 w-full sm:w-auto mt-1 sm:mt-0">
                                     <input type="datetime-local" name="new_deadline" required 
                                            value="{{ a.deadline.strftime('%Y-%m-%dT%H:%M') }}"

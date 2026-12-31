@@ -150,7 +150,7 @@
                 <input type="hidden" name="assignment_id" value="{{ a.id }}">
                 <input type="hidden" name="force_submit" value="">
                 <div class="relative border-2 border-dashed border-orange-300 rounded-xl bg-orange-50 hover:bg-orange-100 transition-colors group cursor-pointer text-center p-4">
-                    <input type="file" name="file" accept="{{ submission_extensions|join(',') }}" required
+                    <input type="file" name="file" data-limit-mb="{{ a.upload_limit_mb }}" accept="{{ submission_extensions|join(',') }}" required
                            class="absolute inset-0 w-full h-full opacity-0 cursor-pointer" 
                            id="file-input-{{ a.id }}" 
                            onchange="updateFileName(this, 'file-text-{{ a.id }}')">
@@ -161,6 +161,7 @@
                         </span>
                     </div>
                 </div>
+                <p class="text-center text-xs text-gray-600">单个文件不超过 {{ a.upload_limit_mb }} MB</p>
                 <button type="submit" class="w-full bg-orange-500 text-white px-4 py-2.5 rounded-xl text-sm font-bold hover:bg-orange-600 active:scale-[0.98] transition-all shadow-md shadow-orange-500/20 flex justify-center items-center">
                     立即提交
                 </button>
@@ -264,7 +265,12 @@
                 return;
             }
 
-            isUploading = true; 
+            const limitMB = Number(fileInput.dataset.limitMb);
+            if (fileInput.files[0].size > limitMB * 1024 * 1024) {
+                alert(`本次作业的文件不能超过 ${limitMB} MB。`);
+                return;
+            }
+            isUploading = true;
             
             if (btn) {
                 btn.innerHTML = '<svg class="animate-spin -ml-1 mr-2 h-4 w-4 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg> 正在上传...';

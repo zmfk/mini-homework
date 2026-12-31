@@ -37,7 +37,10 @@ if not os.path.exists(DATA_DIR):
 
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(DATA_DIR, 'database.db')
 app.config['UPLOAD_FOLDER'] = os.path.join(DATA_DIR, 'uploads')
-app.config['MAX_CONTENT_LENGTH'] = 20 * 1024 * 1024 
+MB = 1024 * 1024
+app.config['MAX_CONTENT_LENGTH'] = 20 * MB
+app.config['DEFAULT_SUBMISSION_MB'] = 20
+app.config['MAX_SUBMISSION_MB'] = 100
 
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
@@ -58,7 +61,20 @@ def add_security_headers(response):
 # ==========================================
 @app.errorhandler(413)
 def request_entity_too_large(error):
-    return jsonify({"success": False, "message": "文件太大了！服务器限制最大 20MB，请压缩后重试。"}), 413
+    if request.endpoint == 'student':
+        message = f"上传请求过大，系统单个作业文件最大为 {app.config['MAX_SUBMISSION_MB']} MB。"
+    else:
+        message = "上传请求超过 20 MB，请压缩后重试。"
+    return jsonify({"success": False, "message": message}), 413
+
+
+def read_upload_limit():
+    value = request.form.get('upload_limit_mb', str(app.config['DEFAULT_SUBMISSION_MB']))
+    maximum = app.config['MAX_SUBMISSION_MB']
+    if value.isdecimal() and len(value) <= len(str(maximum)) and 1 <= int(value) <= maximum:
+        return int(value)
+    flash(f'上传上限必须为 1 到 {maximum} 之间的整数（MB）。', 'error')
+    return None
 
 @app.errorhandler(500)
 def internal_server_error(error):
@@ -142,6 +158,7 @@ class Assignment(db.Model):
     is_archived = db.Column(db.Boolean, default=False)
     last_download_count = db.Column(db.Integer, default=0)
     class_name = db.Column(db.String(50), default='全部班级')
+    upload_limit_mb = db.Column(db.Integer, nullable=False, default=app.config['DEFAULT_SUBMISSION_MB'])
     use_major_filename = db.Column(db.Boolean, default=False)
     check_keyword = db.Column(db.String(50), nullable=True)
     materials = db.Column(db.Text, nullable=True) 
@@ -683,6 +700,9 @@ def admin():
     valid_classes = sorted(list(set([u.class_name for u in all_users if u.role in ['student', 'admin'] and u.username != 'admin' and u.class_name])))
 
     if request.method == 'POST' and 'create_assignment' in request.form:
+        upload_limit = read_upload_limit()
+        if upload_limit is None:
+            return redirect(url_for(request.endpoint))
         title = request.form.get('title')
         deadline_str = request.form.get('deadline')
         target_class = request.form.get('target_class', '').strip()
@@ -707,6 +727,7 @@ def admin():
                 title=title, 
                 deadline=deadline, 
                 class_name=target_class,
+                upload_limit_mb=upload_limit,
                 use_major_filename=request.form.get('use_major_filename') == '1',
                 check_keyword=check_keyword if check_keyword else None,
                 publish_time=get_bj_time()
@@ -1156,6 +1177,20 @@ def update_class(assignment_id):
         flash(f'作业 [{a.title}] 目标班级已修改为: {new_class}', 'success')
     return redirect(request.referrer or url_for('admin'))
 
+@app.post('/admin/update_upload_limit/<int:assignment_id>')
+@login_required
+def update_upload_limit(assignment_id):
+    if current_user.role not in ['admin', 'teacher']:
+        return "无权限访问", 403
+    assignment = db.get_or_404(Assignment, assignment_id)
+    limit = read_upload_limit()
+    if limit is not None:
+        assignment.upload_limit_mb = limit
+        db.session.commit()
+        flash(f'《{assignment.title}》上传上限已修改为 {limit} MB。', 'success')
+    return redirect(url_for(current_user.role))
+
+
 @app.route('/admin/update_naming/<int:assignment_id>', methods=['POST'])
 @login_required
 def update_naming(assignment_id):
@@ -1204,6 +1239,9 @@ def teacher():
     valid_classes = sorted(list(set([u.class_name for u in all_users if u.role in ['student', 'admin'] and u.username != 'admin' and u.class_name])))
 
     if request.method == 'POST' and 'create_assignment' in request.form:
+        upload_limit = read_upload_limit()
+        if upload_limit is None:
+            return redirect(url_for(request.endpoint))
         title = request.form.get('title')
         deadline_str = request.form.get('deadline')
         target_class = request.form.get('target_class', '').strip()
@@ -1228,6 +1266,7 @@ def teacher():
                 title=title, 
                 deadline=deadline, 
                 class_name=target_class,
+                upload_limit_mb=upload_limit,
                 use_major_filename=request.form.get('use_major_filename') == '1',
                 check_keyword=check_keyword if check_keyword else None,
                 publish_time=get_bj_time()
@@ -1298,6 +1337,8 @@ def student():
         return redirect(url_for('teacher'))
         
     if request.method == 'POST':
+        # 表单解析前预留 multipart 开销，解析后按实际文件字节数校验。
+        request.max_content_length = (app.config['MAX_SUBMISSION_MB'] + 1) * MB
         assignment_id = request.form.get('assignment_id')
         file = request.files.get('file')
         assignment = Assignment.query.get(assignment_id)
@@ -1312,7 +1353,11 @@ def student():
 
         ext = os.path.splitext(file.filename)[1].lower() if file else ''
         if ext in SUBMISSION_EXTENSIONS:
-            
+            size = file.stream.seek(0, os.SEEK_END)
+            file.stream.seek(0)
+            if size > assignment.upload_limit_mb * MB:
+                return jsonify({"success": False, "message": f"本次作业的文件不能超过 {assignment.upload_limit_mb} MB。"}), 413
+
             if ext in ['.doc', '.docx']:
                 file_bytes = file.read()
                 file.stream.seek(0)
@@ -1600,6 +1645,8 @@ with app.app_context():
         if 'publish_time' not in assign_columns:
             cursor.execute("ALTER TABLE assignment ADD COLUMN publish_time DATETIME")
             cursor.execute("UPDATE assignment SET publish_time = CURRENT_TIMESTAMP WHERE publish_time IS NULL")
+        if 'upload_limit_mb' not in assign_columns:
+            cursor.execute("ALTER TABLE assignment ADD COLUMN upload_limit_mb INTEGER NOT NULL DEFAULT 20")
         if 'use_major_filename' not in assign_columns:
             cursor.execute("ALTER TABLE assignment ADD COLUMN use_major_filename BOOLEAN DEFAULT 0")
         if 'check_keyword' not in assign_columns:
