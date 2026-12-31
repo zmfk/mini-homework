@@ -147,14 +147,14 @@
                 <input type="hidden" name="assignment_id" value="{{ a.id }}">
                 <input type="hidden" name="force_submit" value="">
                 <div class="relative border-2 border-dashed border-orange-300 rounded-xl bg-orange-50 hover:bg-orange-100 transition-colors group cursor-pointer text-center p-4">
-                    <input type="file" name="file" accept=".pdf,.doc,.docx" required 
+                    <input type="file" name="file" accept="{{ submission_extensions|join(',') }}" required
                            class="absolute inset-0 w-full h-full opacity-0 cursor-pointer" 
                            id="file-input-{{ a.id }}" 
                            onchange="updateFileName(this, 'file-text-{{ a.id }}')">
                     <div class="pointer-events-none flex flex-col items-center justify-center">
                         <svg class="w-6 h-6 text-orange-400 group-hover:text-orange-500 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12"></path></svg>
                         <span id="file-text-{{ a.id }}" class="text-xs text-orange-600 font-medium line-clamp-2 px-2 break-all">
-                            点击选择文件 (PDF/DOC/DOCX)
+                            点击选择文件 ({{ submission_formats }})
                         </span>
                     </div>
                 </div>

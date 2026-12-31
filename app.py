@@ -22,6 +22,9 @@ from openpyxl.utils import get_column_letter
 
 app = Flask(__name__)
 
+SUBMISSION_EXTENSIONS = ('.pdf', '.doc', '.docx', '.zip', '.rar')
+SUBMISSION_FORMATS = '/'.join(ext[1:].upper() for ext in SUBMISSION_EXTENSIONS)
+
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', os.urandom(24).hex())
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
@@ -1229,8 +1232,8 @@ def student():
         if assignment.is_forced_closed or (now_bj > assignment.deadline and not assignment.is_active):
             return jsonify({"success": False, "message": "该作业已截止提交！"}), 403
 
-        if file and file.filename.lower().endswith(('.pdf', '.doc', '.docx')):
-            ext = os.path.splitext(file.filename)[1].lower()
+        ext = os.path.splitext(file.filename)[1].lower() if file else ''
+        if ext in SUBMISSION_EXTENSIONS:
             
             if ext in ['.doc', '.docx']:
                 file_bytes = file.read()
@@ -1263,7 +1266,8 @@ def student():
             old_sub = Submission.query.filter_by(assignment_id=assignment_id, student_id=current_user.username).first()
             if old_sub:
                 old_path = os.path.join(app.config['UPLOAD_FOLDER'], old_sub.file_name)
-                if os.path.exists(old_path): os.remove(old_path)
+                if old_sub.file_name != filename and os.path.exists(old_path):
+                    os.remove(old_path)
                 db.session.delete(old_sub)
             
             db.session.add(Submission(assignment_id=assignment_id, student_id=current_user.username, student_name=current_user.name, file_name=filename, is_cleared=False))
@@ -1273,7 +1277,7 @@ def student():
             
             return jsonify({"success": True, "message": "作业提交成功！"})
         else:
-            return jsonify({"success": False, "message": "只支持上传 PDF, DOC, DOCX 格式！"}), 400
+            return jsonify({"success": False, "message": f"只支持上传 {SUBMISSION_FORMATS} 格式！"}), 400
             
     assignments = Assignment.query.filter(
         (Assignment.class_name == current_user.class_name) | (Assignment.class_name == '全部班级')
@@ -1315,6 +1319,8 @@ def student():
         percent = int(round(submitted_count / total_count * 100))
 
     return render_template('student.html', 
+                           submission_extensions=SUBMISSION_EXTENSIONS,
+                           submission_formats=SUBMISSION_FORMATS,
                            pending_assignments=pending_assignments,
                            overdue_assignments=overdue_assignments,
                            submitted_assignments=submitted_assignments,
