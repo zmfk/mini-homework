@@ -99,6 +99,9 @@
             </div>
             
             <!-- 材料下载区域 -->
+            {% if a.use_major_filename and not sub %}
+            <p class="mt-2 text-xs text-indigo-700 break-all">系统自动命名为 {{ current_user.major or '未填专业' }}-{{ current_user.class_name }}-{{ current_user.username }}-{{ current_user.name }}，保留扩展名。{% if not current_user.major %}请联系管理员补录专业。{% endif %}</p>
+            {% endif %}
             {% if a.materials %}
             <div class="mt-3 flex flex-wrap gap-2">
                 {% for mat in a.materials.split(',') %}
@@ -120,7 +123,7 @@
                 {% if sub.file_exists %}
                     <a href="/download/{{ sub.file_name }}" class="text-sm text-gray-800 hover:text-blue-600 hover:underline flex items-center font-medium truncate pr-4">
                         <svg class="w-4 h-4 mr-2 text-blue-500 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>
-                        <span class="truncate">{{ sub.file_name }}</span>
+                        <span class="truncate">{{ sub.download_name(a, current_user) }}</span>
                     </a>
                 {% elif sub.is_cleared %}
                     <div class="text-sm text-gray-500 flex items-center truncate pr-4">

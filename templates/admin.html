@@ -110,6 +110,7 @@
                             {% endfor %}
                         </datalist>
                     </div>
+                    {% include '_naming_field.html' %}
                     <div>
                         <label class="block text-xs font-medium text-gray-700 mb-1">防伪校验词（必含词）</label>
                         <input type="text" name="check_keyword" placeholder="如：ARP协议实验 (仅支持 doc/docx)" 
@@ -143,12 +144,17 @@
                 <form method="POST" class="space-y-3">
                     <input type="hidden" name="batch_import" value="1">
                     <div>
-                        <label class="block text-[11px] text-gray-500 mb-1">
-                            Excel直接复制，自动跳过表头。<br>
-                            格式：<code>学号 姓名 班级 邮箱/QQ [角色]</code><br>
-                            例如：<code>2023001 张三 计科1班 123456</code>
+                        <label class="flex items-center gap-2 text-xs font-medium text-gray-700 mb-2">
+                            <input type="checkbox" name="include_major" value="1">
+                            第 4 列为专业
                         </label>
-                        <textarea name="student_data" rows="4" required placeholder="2023001 张三 计科1班 123456" 
+                        <p class="text-[11px] text-gray-500 mb-2">
+                            默认顺序为学号、姓名、班级、邮箱/QQ、角色。<br>
+                            勾选后在班级后加专业，邮箱和角色可省略。<br>
+                            <code>2023001 张三 1班 软件工程 123456</code><br>
+                            可从 Excel 粘贴。重复导入同一学号可补录专业。
+                        </p>
+                        <textarea name="student_data" rows="4" required placeholder="粘贴名单，每行一人"
                                   class="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-green-500 outline-none bg-gray-50 focus:bg-white text-xs"></textarea>
                     </div>
                     <button type="submit" class="w-full bg-green-600 text-white font-medium py-2 rounded-lg hover:bg-green-700 transition-all shadow-sm text-xs">
@@ -321,6 +327,7 @@
                                 {% endif %}
                                 <span class="text-gray-300 hidden sm:inline">|</span>
                                 
+                                {% include '_edit_naming.html' %}
                                 <form method="POST" action="/admin/update_deadline/{{ a.id }}" class="inline-flex items-center space-x-1 bg-white px-1.5 py-0.5 rounded border border-gray-200 w-full sm:w-auto mt-1 sm:mt-0">
                                     <input type="datetime-local" name="new_deadline" required 
                                            value="{{ a.deadline.strftime('%Y-%m-%dT%H:%M') }}"
@@ -447,19 +454,19 @@
                 <div class="absolute inset-y-0 left-0 pl-2.5 flex items-center pointer-events-none">
                     <svg class="h-4 w-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"></path></svg>
                 </div>
-                <input type="text" id="userSearchInput" placeholder="搜索姓名/学号/班级..." 
+                <input type="text" id="userSearchInput" placeholder="搜索姓名/学号/班级/专业..."
                        class="w-full pl-9 pr-3 py-1.5 text-sm border border-gray-200 rounded-lg focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 bg-gray-50 focus:bg-white transition-colors">
             </div>
             
             <div class="overflow-y-auto pr-2 space-y-1 flex-grow custom-scrollbar" id="userListContainer">
                 {% for user in users %}
                 <div class="user-item flex flex-col p-2 hover:bg-gray-50 rounded-lg transition-colors border border-transparent hover:border-gray-100 gap-1.5" 
-                     data-search="{{ user.name|lower }} {{ user.username|lower }} {{ user.class_name|lower }}">
+                     data-search="{{ user.name|lower }} {{ user.username|lower }} {{ user.class_name|lower }} {{ (user.major or "")|lower }}">
                     <div class="text-sm flex justify-between items-start">
                         <div class="min-w-0 pr-2">
                             <p class="font-bold text-gray-900 truncate">{{ user.name }}</p>
                             <p class="text-[11px] text-gray-500 truncate">{{ user.username }} ({{ user.role }}) 
-                                <span class="text-indigo-500 font-medium ml-1">[{{ user.class_name }}]</span>
+                                <span class="text-indigo-500 font-medium ml-1">[{{ user.class_name }}] {{ user.major or ('未填专业' if user.role == 'student' else '') }}</span>
                             </p>
                         </div>
                     </div>

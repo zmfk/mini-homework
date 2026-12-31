@@ -1,0 +1,8 @@
+<label class="block text-xs font-medium text-gray-700">
+    下载文件名
+    <select name="use_major_filename" class="block mt-1 px-2 py-2 w-full text-sm bg-white border border-gray-300 rounded-lg">
+        <option value="0">学号_姓名_作业名称</option>
+        <option value="1" {% if a is defined and a.use_major_filename %}selected{% endif %}>专业-班级-学号-姓名</option>
+    </select>
+    <span class="block mt-1 text-gray-500 font-normal">专业取自导入名单，缺失时显示“未填专业”。</span>
+</label>

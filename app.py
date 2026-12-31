@@ -117,6 +117,7 @@ class User(UserMixin, db.Model):
     role = db.Column(db.String(20), nullable=False)
     name = db.Column(db.String(50), nullable=False)
     class_name = db.Column(db.String(50), default='默认班级')
+    major = db.Column(db.String(100), nullable=True)
     email = db.Column(db.String(100), nullable=True)
     known_fingerprints = db.Column(db.String(255), nullable=True)
 
@@ -130,9 +131,14 @@ class Assignment(db.Model):
     is_archived = db.Column(db.Boolean, default=False)
     last_download_count = db.Column(db.Integer, default=0)
     class_name = db.Column(db.String(50), default='全部班级')
+    use_major_filename = db.Column(db.Boolean, default=False)
     check_keyword = db.Column(db.String(50), nullable=True)
     materials = db.Column(db.Text, nullable=True) 
     reminder_sent = db.Column(db.Boolean, default=False)
+
+def filename_part(value):
+    return re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', value).strip(' .') or '_'
+
 
 class Submission(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -142,6 +148,15 @@ class Submission(db.Model):
     file_name = db.Column(db.String(150), nullable=False)
     submit_time = db.Column(db.DateTime, server_default=db.func.now())
     is_cleared = db.Column(db.Boolean, default=False) 
+
+    def download_name(self, assignment, student):
+        if not assignment or not assignment.use_major_filename:
+            return self.file_name
+        major = student.major if student else None
+        class_name = student.class_name if student else None
+        parts = (major or '未填专业', class_name or '未填班级', self.student_id, self.student_name)
+        return '-'.join(filename_part(part) for part in parts) + os.path.splitext(self.file_name)[1]
+
 
 class SystemConfig(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -681,6 +696,7 @@ def admin():
                 title=title, 
                 deadline=deadline, 
                 class_name=target_class,
+                use_major_filename=request.form.get('use_major_filename') == '1',
                 check_keyword=check_keyword if check_keyword else None,
                 publish_time=get_bj_time()
             )
@@ -708,7 +724,9 @@ def admin():
             
     if request.method == 'POST' and 'batch_import' in request.form:
         student_data = request.form.get('student_data')
-        lines = student_data.strip().split('\n')
+        include_major = request.form.get('include_major') == '1'
+        updated_count = 0
+        lines = student_data.splitlines()
         count = 0
         invalid_count = 0 
         
@@ -720,7 +738,13 @@ def admin():
             line_str = line_str.replace('\t', ' ').replace(',', ' ').replace('，', ' ')
             parts = line_str.split()
             
+            if include_major and re.search(r'[\t,，]', line):
+                parts = [field.strip() for field in re.split(r'[\t,，]', line)]
+            if include_major and (len(parts) < 4 or not all(parts[:4]) or '@' in parts[3] or parts[3].isdigit()):
+                invalid_count += 1
+                continue
             if len(parts) >= 2:
+                major = parts.pop(3) if include_major else None
                 username = parts[0].strip()
                 name = parts[1].strip()
                 
@@ -738,28 +762,32 @@ def admin():
                 if email and email.isdigit():
                     email = f"{email}@qq.com"
 
-                if not User.query.filter_by(username=username).first():
+                existing_user = User.query.filter_by(username=username).first()
+                if not existing_user:
                     new_user = User(
                         username=username,
                         password_hash=generate_password_hash(username),
                         role=role,
                         name=name,
                         class_name=class_name,
+                        major=major,
                         email=email
                     )
                     db.session.add(new_user)
                     count += 1
                 else:
-                    existing_user = User.query.filter_by(username=username).first()
+                    updated_count += 1
+                    if major:
+                        existing_user.major = major
                     existing_user.class_name = class_name
                     if email: existing_user.email = email
                     if role != 'student': existing_user.role = role
         db.session.commit()
         
         if invalid_count > 0:
-            flash(f'成功处理 {count} 名新用户！另有 {invalid_count} 行因格式错误被跳过。', 'success')
+            flash(f'新增 {count} 人，更新 {updated_count} 人。另有 {invalid_count} 行因格式错误被跳过。', 'success')
         else:
-            flash(f'成功处理 {count} 名新用户！', 'success')
+            flash(f'新增 {count} 人，更新 {updated_count} 人。', 'success')
 
     if request.method == 'POST' and 'change_password' in request.form:
         user = User.query.get(request.form.get('user_id'))
@@ -1090,6 +1118,17 @@ def update_class(assignment_id):
         flash(f'作业 [{a.title}] 目标班级已修改为: {new_class}', 'success')
     return redirect(request.referrer or url_for('admin'))
 
+@app.route('/admin/update_naming/<int:assignment_id>', methods=['POST'])
+@login_required
+def update_naming(assignment_id):
+    if current_user.role not in ['admin', 'teacher']:
+        return "无权限访问", 403
+    assignment = db.get_or_404(Assignment, assignment_id)
+    assignment.use_major_filename = request.form.get('use_major_filename') == '1'
+    db.session.commit()
+    flash(f'《{assignment.title}》下载文件名已更新，已交作业也会使用新格式。', 'success')
+    return redirect(url_for(current_user.role))
+
 @app.route('/admin/update_keyword/<int:assignment_id>', methods=['POST'])
 @login_required
 def update_keyword(assignment_id):
@@ -1151,6 +1190,7 @@ def teacher():
                 title=title, 
                 deadline=deadline, 
                 class_name=target_class,
+                use_major_filename=request.form.get('use_major_filename') == '1',
                 check_keyword=check_keyword if check_keyword else None,
                 publish_time=get_bj_time()
             )
@@ -1360,15 +1400,25 @@ def download_file(filename):
         flash('文件不存在或已被清理！', 'error')
         return redirect(request.referrer or url_for('index'))
 
+    submissions = Submission.query.filter_by(file_name=filename)
     if current_user.role not in ['admin', 'teacher']:
-        sub = Submission.query.filter_by(student_id=current_user.username, file_name=filename).first()
+        sub = submissions.filter_by(student_id=current_user.username).first()
         is_material = filename.startswith('mat_')
         
         if not sub and not is_material:
             flash('安全拦截：你无权下载其他人的作业！', 'error')
             return redirect(request.referrer or url_for('index'))
 
-    return send_from_directory(app.config['UPLOAD_FOLDER'], filename, as_attachment=True)
+    else:
+        sub = submissions.first()
+
+    download_name = filename
+    if sub:
+        assignment = db.session.get(Assignment, sub.assignment_id)
+        if assignment and assignment.use_major_filename:
+            student = User.query.filter_by(username=sub.student_id).first()
+            download_name = sub.download_name(assignment, student)
+    return send_from_directory(app.config['UPLOAD_FOLDER'], filename, as_attachment=True, download_name=download_name)
 
 # ==========================================
 # 优化：带有压缩的打包下载逻辑
@@ -1394,7 +1444,7 @@ def download_zip(assignment_id):
     try:
         with zipfile.ZipFile(temp_zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
             all_students = User.query.filter(User.role.in_(['student', 'admin']), User.username != 'admin').all()
-            student_class_map = {u.username: u.class_name for u in all_students}
+            students_by_id = {u.username: u for u in all_students}
             
             if assignment.class_name != '全部班级':
                 target_students = [s for s in all_students if s.class_name == assignment.class_name]
@@ -1423,13 +1473,14 @@ def download_zip(assignment_id):
                 for sub in subs:
                     filepath = os.path.join(app.config['UPLOAD_FOLDER'], sub.file_name)
                     if os.path.exists(filepath):
-                        zf.write(filepath, sub.file_name)
+                        zf.write(filepath, sub.download_name(assignment, students_by_id.get(sub.student_id)))
             else:
                 classes_involved = sorted(list(set([u.class_name for u in all_students if u.class_name])))
                 
                 for cls in classes_involved:
+                    folder = filename_part(cls)
                     cls_students = [s for s in all_students if s.class_name == cls]
-                    cls_subs = [s for s in subs if student_class_map.get(s.student_id) == cls]
+                    cls_subs = [s for s in subs if s.student_id in students_by_id and students_by_id[s.student_id].class_name == cls]
                     cls_sub_ids = [s.student_id for s in cls_subs]
                     cls_not_sub = [f"{s.username}-{s.name}" for s in cls_students if s.username not in cls_sub_ids]
                     
@@ -1451,12 +1502,13 @@ def download_zip(assignment_id):
                     cls_list_content = f"【{assignment.title}】- {cls}班\n\n已交名单({len(cls_subs)}人):\n" + "\n".join(cls_submitted_lines)
                     cls_list_content += f"\n\n未交名单({len(cls_not_sub)}人):\n" + "\n".join(cls_not_sub)
                     
-                    zf.writestr(f"{cls}/名单汇总_{cls}.txt", cls_list_content.encode('utf-8'))
+                    zf.writestr(f"{folder}/名单汇总_{folder}.txt", cls_list_content.encode('utf-8'))
                     
                     for sub in cls_subs:
                         filepath = os.path.join(app.config['UPLOAD_FOLDER'], sub.file_name)
                         if os.path.exists(filepath):
-                            zf.write(filepath, f"{cls}/{sub.file_name}")
+                            name = sub.download_name(assignment, students_by_id[sub.student_id])
+                            zf.write(filepath, f"{folder}/{name}")
 
         safe_class = assignment.class_name.replace('/', '_').replace('\\', '_')
         safe_title = assignment.title.replace('/', '_').replace('\\', '_')
@@ -1491,6 +1543,8 @@ with app.app_context():
         user_columns = [col[1] for col in cursor.fetchall()]
         if 'class_name' not in user_columns:
             cursor.execute("ALTER TABLE user ADD COLUMN class_name VARCHAR(50) DEFAULT '默认班级'")
+        if 'major' not in user_columns:
+            cursor.execute("ALTER TABLE user ADD COLUMN major VARCHAR(100)")
         if 'email' not in user_columns:
             cursor.execute("ALTER TABLE user ADD COLUMN email VARCHAR(100)")
         if 'known_fingerprints' not in user_columns:
@@ -1508,6 +1562,8 @@ with app.app_context():
         if 'publish_time' not in assign_columns:
             cursor.execute("ALTER TABLE assignment ADD COLUMN publish_time DATETIME")
             cursor.execute("UPDATE assignment SET publish_time = CURRENT_TIMESTAMP WHERE publish_time IS NULL")
+        if 'use_major_filename' not in assign_columns:
+            cursor.execute("ALTER TABLE assignment ADD COLUMN use_major_filename BOOLEAN DEFAULT 0")
         if 'check_keyword' not in assign_columns:
             cursor.execute("ALTER TABLE assignment ADD COLUMN check_keyword VARCHAR(50)")
         if 'materials' not in assign_columns:
