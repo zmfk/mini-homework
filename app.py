@@ -738,6 +738,7 @@ def admin():
         include_major = request.form.get('include_major') == '1'
         updated_count = 0
         major_count = 0
+        cleared_email_count = 0
         lines = student_data.splitlines()
         count = 0
         invalid_count = 0 
@@ -804,14 +805,24 @@ def admin():
                     count += 1
                 else:
                     updated_count += 1
+                    # 在更新专业前同时核对原专业和本次导入的专业。
+                    old_email = (existing_user.email or '').strip()
+                    if email:
+                        existing_user.email = email
+                    elif old_email and '@' not in old_email and (
+                        existing_user.email_status == 'major' or old_email == major
+                    ):
+                        existing_user.email = None
+                        cleared_email_count += 1
                     if major:
                         existing_user.major = major
                     existing_user.class_name = class_name
-                    if email: existing_user.email = email
                     if role != 'student': existing_user.role = role
         db.session.commit()
         
         summary = f'新增 {count} 人，更新 {updated_count} 人，其中写入专业 {major_count} 人。'
+        if cleared_email_count:
+            summary += f'已清除 {cleared_email_count} 人邮箱栏中的专业名称。'
         if invalid_count:
             summary += f'跳过 {invalid_count} 行，请检查列顺序。邮箱可留空。'
         flash(summary, 'success' if count or updated_count else 'error')
