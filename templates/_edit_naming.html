@@ -1,6 +1,6 @@
 <details>
     <summary class="cursor-pointer text-indigo-600">文件命名 · {{ '专业-班级-学号-姓名' if a.use_major_filename else '默认' }}</summary>
-    <form method="POST" action="{{ url_for('update_naming', assignment_id=a.id) }}" class="mt-2 space-y-2">
+    <form method="POST" action="{{ url_for('update_naming', assignment_id=a.id) }}" class="mt-2 space-y-2"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         {% include '_naming_field.html' %}
         <button class="bg-indigo-600 text-white px-3 py-1 rounded" type="submit">保存命名规则</button>
     </form>

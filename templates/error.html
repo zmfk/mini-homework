@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>请求未完成</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='tailwind.css') }}">
+<main class="max-w-md mx-auto mt-20 p-8 text-gray-800">
+    <h1 class="font-bold text-xl mb-4">请求未完成</h1>
+    <p class="mb-4">{{ message }}</p>
+    <a class="text-blue-600 hover:underline" href="{{ url_for('index') }}">返回首页</a>
+</main>
+</html>

@@ -15,7 +15,7 @@
 
 *   **后端框架**：Python 3 / Flask / Flask-SQLAlchemy / Flask-Login
 *   **数据库**：SQLite (零配置，轻量级单文件存储)
-*   **前端技术**：Tailwind CSS (CDN 引入) / 原生 JavaScript
+*   **前端技术**：Tailwind CSS（本地预编译） / 原生 JavaScript
 *   **部署环境**：兼容 PythonAnywhere / Render / 通用云服务器
 
 ## 本地运行指南
@@ -40,3 +40,14 @@ python app.py
 ```
 
 > 系统初始化说明：首次运行应用时，程序会自动在 data/ 目录下创建 SQLite 数据库，并生成默认的管理员账号（账号：admin，密码：admin123）。
+
+
+## 升级与验证
+
+- 升级前停服并备份整个 `data/` 目录，安装新版依赖。首次启动会启用 SQLite WAL 并为每个学生和作业建立唯一索引。旧库中同一学生同一作业有多条记录时，按提交时间、记录 ID 降序保留第一条，其余移入 `submission_history`，不删除对应文件。不同作业已被旧版覆盖的同名文件需要从原始备份恢复。
+- 生产环境请设置固定的 `SECRET_KEY` 并及时修改初始密码。未配置密钥时，系统在持久化数据目录生成 `.secret_key`。可用 `HOMEWORK_DATA_DIR` 指定目录。切换密钥会使旧登录失效。
+- 邮箱功能使用 `GMAIL_USER` 和 `GMAIL_PASS`。验证码每个账号每 60 秒可发送一次，5 分钟内有效，最多试错 5 次。验证时填写新密码。截止提醒由访问触发，每 15 分钟检查一次，发送失败后可再次尝试。
+- 所有 POST 表单均需要 CSRF 令牌，异步请求使用 `X-CSRFToken`。作业打包也改为 POST。系统只能确认压缩包生成成功，清空前请核对本地下载文件是否完整。
+- Word 关键词检查按块读取，单次扫描最多处理前 64 MiB 文本或原始数据。未命中时学生可按提示确认继续。
+- 运行 `python -m unittest -v` 使用临时数据库和模拟邮件服务进行回归测试。
+- 模板样式已提交到 `static/tailwind.css`。修改样式后在仓库根目录运行 `npx --yes tailwindcss@3.4.17 --content "./templates/**/*.html,./app.py" --minify -o static/tailwind.css`，部署无需 Node.js。

@@ -3,7 +3,7 @@ services:
     name: mini-homework
     env: python
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app
+    startCommand: gunicorn --threads 4 --timeout 300 app:app
     disk:
       name: data
       mountPath: /opt/render/project/src/data

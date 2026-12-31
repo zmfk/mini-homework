@@ -1,39 +1,83 @@
+import hmac
 import os
-import io
-import zipfile
-import requests
-import sqlite3
 import re
-import random
+import secrets
 import smtplib
+import tempfile
 import threading
 import time
-import tempfile
-from email.mime.text import MIMEText
-from email.header import Header
+import zipfile
+from collections import defaultdict
 from datetime import datetime, timedelta
-from flask import Flask, Request, current_app, g, render_template, request, redirect, url_for, flash, send_from_directory, send_file, jsonify, session, after_this_request
-from flask_sqlalchemy import SQLAlchemy
-from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
-from werkzeug.security import generate_password_hash, check_password_hash
+from email.header import Header
+from email.mime.text import MIMEText
+from functools import wraps
+
 import openpyxl
-from openpyxl.styles import Font, Alignment, PatternFill
+import requests
+from flask import (
+    Flask,
+    Request,
+    current_app,
+    flash,
+    g,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    send_from_directory,
+    session,
+    url_for,
+)
+from flask_login import (
+    LoginManager,
+    current_user,
+    login_required,
+    login_user,
+    logout_user,
+)
+from flask_wtf.csrf import CSRFError, CSRFProtect
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from sqlalchemy.dialects.sqlite import insert
+from werkzeug.security import check_password_hash, generate_password_hash
+
+from database import initialize, secret_key
+from files import (
+    build_archive,
+    inspect_word,
+    remove_unused,
+    save_materials,
+    save_submission,
+)
+from models import (
+    ActionLog,
+    Assignment,
+    ResetChallenge,
+    Submission,
+    SystemConfig,
+    User,
+    db,
+    filename_part,
+    get_bj_time,
+)
+from reminders import check_and_send_reminders
 
 app = Flask(__name__)
 
 SUBMISSION_EXTENSIONS = ('.pdf', '.doc', '.docx', '.zip', '.rar')
 SUBMISSION_FORMATS = '/'.join(ext[1:].upper() for ext in SUBMISSION_EXTENSIONS)
 
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', os.urandom(24).hex())
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
-DATA_DIR = os.path.join(BASE_DIR, 'data')
-
-if not os.path.exists(DATA_DIR):
-    os.makedirs(DATA_DIR)
+DATA_DIR = os.path.abspath(os.getenv('HOMEWORK_DATA_DIR') or os.path.join(BASE_DIR, 'data'))
+os.makedirs(DATA_DIR, exist_ok=True)
+app.config['SECRET_KEY'] = secret_key(DATA_DIR)
+app.config['WTF_CSRF_TIME_LIMIT'] = None
+CSRFProtect(app)
 
 app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(DATA_DIR, 'database.db')
 app.config['UPLOAD_FOLDER'] = os.path.join(DATA_DIR, 'uploads')
@@ -55,7 +99,7 @@ class HomeworkRequest(Request):
 app.request_class = HomeworkRequest
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 
-db = SQLAlchemy(app)
+db.init_app(app)
 login_manager = LoginManager(app)
 login_manager.login_view = 'login'
 
@@ -76,7 +120,18 @@ def request_entity_too_large(error):
         message = f"上传请求过大，系统单个作业文件最大为 {app.config['MAX_SUBMISSION_MB']} MB。"
     else:
         message = "上传请求超过 20 MB，请压缩后重试。"
-    return jsonify({"success": False, "message": message}), 413
+    return error_response(message, 413)
+
+
+def error_response(message, status):
+    if request.is_json or request.path.startswith('/api/') or request.accept_mimetypes.best_match(['text/html', 'application/json']) == 'application/json':
+        return jsonify(success=False, message=message), status
+    return render_template('error.html', message=message), status
+
+
+@app.errorhandler(CSRFError)
+def invalid_csrf(error):
+    return error_response('页面验证失败，请刷新页面后重试。', 400)
 
 
 def read_upload_limit():
@@ -94,11 +149,9 @@ def internal_server_error(error):
     cause = getattr(error, 'original_exception', None) or error
     app.logger.error("error_id=%s endpoint=%s stage=%s error=%s",
                      error_id, request.endpoint, stage, type(cause).__name__, exc_info=cause)
-    return jsonify({"success": False, "message": f"服务器在{stage}时出错，请联系管理员。错误编号 {error_id}"}), 500
-# ==========================================
+    db.session.rollback()
+    return error_response(f"服务器在{stage}时出错，请联系管理员。错误编号 {error_id}", 500)
 
-def get_bj_time():
-    return datetime.utcnow() + timedelta(hours=8)
 
 def get_folder_size(folder_path):
     total_size = 0
@@ -112,114 +165,9 @@ def get_folder_size(folder_path):
                     pass
     return round(total_size / (1024 * 1024), 2)
 
-# ==========================================
-# 核心增强：通用的 Word 文本提取器
-# ==========================================
-def extract_text_from_word(file_bytes):
-    text_content = ""
-    has_macro = False
-    
-    try:
-        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
-            if 'word/vbaProject.bin' in zf.namelist():
-                has_macro = True
-            
-            if 'word/document.xml' in zf.namelist():
-                xml_content = zf.read('word/document.xml').decode('utf-8', errors='ignore')
-                text_content = re.sub(r'<[^>]+>', ' ', xml_content)
-                return text_content, has_macro
-    except Exception:
-        pass 
-        
-    try:
-        text_utf16 = file_bytes.decode('utf-16-le', errors='ignore')
-        text_utf8 = file_bytes.decode('utf-8', errors='ignore')
-        text_gbk = file_bytes.decode('gbk', errors='ignore')
-        text_content = text_utf16 + " " + text_utf8 + " " + text_gbk
-    except Exception:
-        pass
-        
-    return text_content, has_macro
-# ==========================================
-
-class User(UserMixin, db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    username = db.Column(db.String(50), unique=True, nullable=False)
-    password_hash = db.Column(db.String(128), nullable=False)
-    role = db.Column(db.String(20), nullable=False)
-    name = db.Column(db.String(50), nullable=False)
-    class_name = db.Column(db.String(50), default='默认班级')
-    major = db.Column(db.String(100), nullable=True)
-    email = db.Column(db.String(100), nullable=True)
-    known_fingerprints = db.Column(db.String(255), nullable=True)
-
-    @property
-    def email_status(self):
-        if not self.email or not self.email.strip():
-            return 'missing'
-        if self.major and self.email.strip() == self.major.strip():
-            return 'major'
-        if not re.fullmatch(r'[^@\s\\]+@[^@\s\\.]+(?:\.[^@\s\\.]+)+', self.email):
-            return 'invalid'
-        return 'present'
-
-
-class Assignment(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    title = db.Column(db.String(100), nullable=False)
-    publish_time = db.Column(db.DateTime, default=get_bj_time) 
-    deadline = db.Column(db.DateTime, nullable=False)
-    is_active = db.Column(db.Boolean, default=False)
-    is_forced_closed = db.Column(db.Boolean, default=False) 
-    is_archived = db.Column(db.Boolean, default=False)
-    last_download_count = db.Column(db.Integer, default=0)
-    class_name = db.Column(db.String(50), default='全部班级')
-    upload_limit_mb = db.Column(db.Integer, nullable=False, default=app.config['DEFAULT_SUBMISSION_MB'])
-    use_major_filename = db.Column(db.Boolean, default=False)
-    check_keyword = db.Column(db.String(50), nullable=True)
-    materials = db.Column(db.Text, nullable=True) 
-    reminder_sent = db.Column(db.Boolean, default=False)
-
-def filename_part(value):
-    return re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', value).strip(' .') or '_'
-
-
-class Submission(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    assignment_id = db.Column(db.Integer, db.ForeignKey('assignment.id'), nullable=False)
-    student_id = db.Column(db.String(50), nullable=False)
-    student_name = db.Column(db.String(50), nullable=False)
-    file_name = db.Column(db.String(150), nullable=False)
-    submit_time = db.Column(db.DateTime, server_default=db.func.now())
-    is_cleared = db.Column(db.Boolean, default=False) 
-
-    def download_name(self, assignment, student):
-        if not assignment or not assignment.use_major_filename:
-            return self.file_name
-        major = student.major if student else None
-        class_name = student.class_name if student else None
-        parts = (major or '未填专业', class_name or '未填班级', self.student_id, self.student_name)
-        return '-'.join(filename_part(part) for part in parts) + os.path.splitext(self.file_name)[1]
-
-
-class SystemConfig(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    is_maintenance = db.Column(db.Boolean, default=False)
-    message = db.Column(db.String(255), default='系统正在进行维护升级，暂时无法访问。预计很快恢复，请稍后再试。')
-    start_time = db.Column(db.DateTime, nullable=True)
-    end_time = db.Column(db.DateTime, nullable=True)
-
-class ActionLog(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    student_id = db.Column(db.String(100), nullable=False) 
-    action = db.Column(db.String(150), nullable=False)
-    ip_address = db.Column(db.String(50))
-    user_agent = db.Column(db.String(255))
-    time = db.Column(db.DateTime, default=get_bj_time)
-
 @login_manager.user_loader
 def load_user(user_id):
-    return User.query.get(int(user_id))
+    return db.session.get(User, int(user_id))
 
 # ==========================================
 # 修复：真实 IP、极限容错 UA、姓名学号拼接
@@ -251,101 +199,26 @@ def log_action(student_id, action, req_obj=None):
         db.session.add(log)
         db.session.commit()
     except Exception as e:
+        db.session.rollback()
         print("记录日志失败", e)
 # ==========================================
 
+def system_config():
+    if 'sys_config' not in g:
+        g.sys_config = SystemConfig.query.first()
+    return g.sys_config
+
+
 @app.context_processor
 def inject_sys_config():
-    return dict(sys_config=SystemConfig.query.first())
-
-# ==========================================
-# 核心：邮件发信逻辑与懒加载触发（按学生聚合版）
-# ==========================================
-def send_aggregated_reminder_email(to_email, student_name, assignments):
-    mail_user = os.environ.get('GMAIL_USER')
-    mail_pass = os.environ.get('GMAIL_PASS')
-    if not mail_user or not mail_pass:
-        print("未配置发信邮箱环境变量，跳过发送")
-        return
-
-    try:
-        task_list_str = ""
-        for i, a in enumerate(assignments, 1):
-            task_list_str += f"{i}. 《{a.title}》，截止时间：{a.deadline.strftime('%Y-%m-%d %H:%M')}\n"
-            
-        subject = f"【作业提醒】您有 {len(assignments)} 项作业即将截止"
-        body = f"您好，{student_name}：\n\n系统提醒您，以下作业即将截止，您目前尚未提交：\n\n{task_list_str}\n请您抓紧时间登录系统完成提交。\n\n祝您学习顺利！"
-        
-        message = MIMEText(body, 'plain', 'utf-8')
-        message['From'] = Header(f"作业提交系统 <{mail_user}>")
-        message['To'] = Header(to_email)
-        message['Subject'] = Header(subject)
-
-        smtpObj = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=10)
-        smtpObj.login(mail_user, mail_pass)
-        smtpObj.sendmail(mail_user, [to_email], message.as_string())
-        smtpObj.quit()
-        print(f"[{get_bj_time()}] 成功发送汇总提醒给 {student_name} ({to_email})，共 {len(assignments)} 项作业")
-    except Exception as e:
-        print(f"[{get_bj_time()}] 发送提醒邮件给 {to_email} 失败: {e}")
-
-def check_and_send_reminders():
-    with app.app_context():
-        try:
-            now = get_bj_time()
-            target_time = now + timedelta(hours=6)
-            
-            assignments = Assignment.query.filter(
-                Assignment.deadline <= target_time,
-                Assignment.deadline > now,
-                Assignment.reminder_sent == False,
-                Assignment.is_forced_closed == False,
-                Assignment.is_active == False,
-                Assignment.is_archived == False
-            ).all()
-
-            if not assignments:
-                return
-
-            all_students = User.query.filter(User.role.in_(['student', 'admin']), User.username != 'admin').all()
-            student_tasks = {}
-
-            for a in assignments:
-                result = db.session.execute(
-                    db.text("UPDATE assignment SET reminder_sent = 1 WHERE id = :id AND reminder_sent = 0"),
-                    {"id": a.id}
-                )
-                db.session.commit()
-                
-                if result.rowcount > 0:
-                    if a.class_name == '全部班级':
-                        target_students = all_students
-                    else:
-                        target_students = [u for u in all_students if u.class_name == a.class_name]
-                        
-                    subs = Submission.query.filter_by(assignment_id=a.id).all()
-                    sub_ids = [s.student_id for s in subs]
-                    not_submitted = [u for u in target_students if u.username not in sub_ids and u.email]
-                    
-                    for stu in not_submitted:
-                        if stu.username not in student_tasks:
-                            student_tasks[stu.username] = {'user': stu, 'assignments': []}
-                        student_tasks[stu.username]['assignments'].append(a)
-
-            for username, data in student_tasks.items():
-                stu = data['user']
-                pending_assigns = data['assignments']
-                send_aggregated_reminder_email(stu.email, stu.name, pending_assigns)
-                
-        except Exception as e:
-            print(f"自动检查任务出错: {e}")
+    return dict(sys_config=g.get('sys_config'))
 
 _last_reminder_check = 0
 
 @app.before_request
 def lazy_check_reminders():
     global _last_reminder_check
-    if request.endpoint == 'static':
+    if request.endpoint == 'static' or app.testing or not (os.getenv('GMAIL_USER') and os.getenv('GMAIL_PASS')):
         return
         
     current_time = time.time()
@@ -354,14 +227,11 @@ def lazy_check_reminders():
         
     _last_reminder_check = current_time
     
-    try:
-        config = SystemConfig.query.first()
-        if config and config.is_maintenance:
-            return
-    except Exception:
-        pass
+    config = system_config()
+    if config and config.is_maintenance:
+        return
         
-    threading.Thread(target=check_and_send_reminders).start()
+    threading.Thread(target=check_and_send_reminders, args=(app,), daemon=True).start()
 # ==========================================
 
 @app.before_request
@@ -371,7 +241,7 @@ def check_maintenance():
         return
 
     try:
-        config = SystemConfig.query.first()
+        config = system_config()
         
         # 【核心修复 1】：不管是谁（包括管理员），只要发出请求，第一件事就是检查是否过期
         if config and config.is_maintenance:
@@ -406,11 +276,12 @@ def check_maintenance():
 
             return redirect(url_for('maintenance_page'))
     except Exception:
-        pass 
+        db.session.rollback()
+        raise
 
 @app.route('/maintenance')
 def maintenance_page():
-    config = SystemConfig.query.first()
+    config = system_config()
     msg = config.message if config else '系统维护中...'
     start_str = config.start_time.strftime('%Y-%m-%d %H:%M') if config and config.start_time else None
     end_str = config.end_time.strftime('%Y-%m-%d %H:%M') if config and config.end_time else None
@@ -464,6 +335,7 @@ def login():
     if request.method == 'POST':
         user = User.query.filter_by(username=request.form.get('username')).first()
         if user and check_password_hash(user.password_hash, request.form.get('password')):
+            session.clear()
             login_user(user)
             
             fp = request.form.get('device_fingerprint', 'unknown')
@@ -484,7 +356,7 @@ def login():
                 log_action(user.username, "登录了系统", request)
             
             # 如果当前在维护，且登录的是学生，直接踢到维护页
-            config = SystemConfig.query.first()
+            config = system_config()
             if config and config.is_maintenance and user.role == 'student':
                 now_bj = get_bj_time()
                 if config.end_time and now_bj > config.end_time:
@@ -498,13 +370,17 @@ def login():
         flash('学号或密码错误', 'error')
     
     contact_email = os.environ.get('CONTACT_EMAIL', '')
+    for key in ('reset_id', 'reset_time', 'reset_code'):
+        session.pop(key, None)
     return render_template('login.html', contact_email=contact_email)
 
 @app.route('/api/send_email_code', methods=['POST'])
 def api_send_email_code():
-    data = request.get_json()
-    student_id = data.get('student_id', '').strip()
-    student_name = data.get('student_name', '').strip()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k].strip() for k in ('student_id', 'student_name')):
+        return jsonify(success=False, message='请提供学号和姓名'), 400
+    student_id = data['student_id'].strip()
+    student_name = data['student_name'].strip()
     req_fp = data.get('fingerprint', 'unknown')
 
     user = User.query.filter_by(username=student_id).first()
@@ -512,13 +388,22 @@ def api_send_email_code():
     if not user or user.name != student_name:
         return jsonify({"success": False, "message": "学号或姓名错误，请检查输入"})
         
-    if not user.email:
+    if user.email_status != 'present':
         return jsonify({"success": False, "message": "⚠️ 您未绑定邮箱，无法自助重置密码。请直接联系管理员核实身份后进行人工重置。"})
-
-    code = str(random.randint(100000, 999999))
-    session['reset_code'] = code
-    session['reset_id'] = student_id
-    session['reset_time'] = datetime.now().timestamp()
+    mail_user = os.environ.get('GMAIL_USER')
+    mail_pass = os.environ.get('GMAIL_PASS')
+    if not mail_user or not mail_pass:
+        return jsonify(success=False, message='管理员未配置发信邮箱，无法发送验证码。')
+    code = str(secrets.randbelow(900000) + 100000)
+    token = secrets.token_hex(32)
+    issued = int(time.time())
+    values = dict(token=token, issued=issued, attempts=0, digest=reset_digest(token, code))
+    claim = insert(ResetChallenge).values(user_id=user.id, **values).on_conflict_do_update(
+        index_elements=['user_id'], set_=values, where=ResetChallenge.issued <= issued - 60)
+    result = db.session.execute(claim)
+    db.session.commit()
+    if not result.rowcount:
+        return jsonify(success=False, message='请等待60秒后再发送'), 429
 
     is_known = False
     if req_fp != 'unknown' and user.known_fingerprints and req_fp in user.known_fingerprints.split(','):
@@ -527,12 +412,6 @@ def api_send_email_code():
     warning_text = ""
     if not is_known and user.known_fingerprints:
         warning_text = "\n\n⚠️【安全警告】系统检测到此次请求来自一台您从未使用过的新设备！如果这不是您本人的操作，请忽略此邮件，并立即联系管理员！"
-
-    mail_user = os.environ.get('GMAIL_USER')
-    mail_pass = os.environ.get('GMAIL_PASS')
-
-    if not mail_user or not mail_pass:
-        return jsonify({"success": False, "message": "管理员未配置发信邮箱，无法发送验证码。"})
 
     try:
         message = MIMEText(f"您好，{user.name}：\n\n您正在申请重置作业系统的密码。您的验证码是：{code}\n\n验证码5分钟内有效。如非本人操作，请忽略本邮件。{warning_text}", 'plain', 'utf-8')
@@ -544,44 +423,42 @@ def api_send_email_code():
         smtpObj.login(mail_user, mail_pass)
         smtpObj.sendmail(mail_user, [user.email], message.as_string())
         smtpObj.quit()
-        
+        session['reset_token'] = token
         return jsonify({"success": True, "message": f"验证码已发送至您的邮箱：{user.email[:3]}***{user.email[-4:]}\n\n(如果没收到，请留意垃圾箱)"})
     except smtplib.SMTPAuthenticationError:
         return jsonify({"success": False, "message": "邮箱认证失败，请检查管理员配置的应用专用密码是否正确。"})
-    except Exception as e:
-        return jsonify({"success": False, "message": f"邮件发送失败，请稍后再试。错误信息：{str(e)}"})
+    except Exception:
+        return jsonify(success=False, message='邮件发送失败，请稍后再试。')
 
 @app.route('/api/verify_email_code', methods=['POST'])
 def api_verify_email_code():
-    data = request.get_json()
-    code = data.get('code', '').strip()
-
-    save_code = session.get('reset_code')
-    save_id = session.get('reset_id')
-    save_time = session.get('reset_time')
-
-    if not save_code or not save_id or not save_time:
-        return jsonify({"success": False, "message": "请先获取验证码"})
-
-    if datetime.now().timestamp() - save_time > 300:
-        return jsonify({"success": False, "message": "验证码已过期，请重新获取"})
-
-    if code != save_code:
-        return jsonify({"success": False, "message": "验证码错误，请检查输入"})
-
-    user = User.query.filter_by(username=save_id).first()
-    if user:
-        user.password_hash = generate_password_hash(user.username)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('code'), str) or not isinstance(data.get('new_password'), str):
+        return jsonify(success=False, message='请提供验证码和新密码'), 400
+    password = data['new_password'].strip()
+    if not 6 <= len(password) <= 128:
+        return jsonify(success=False, message='新密码长度必须为6到128位'), 400
+    token = session.get('reset_token')
+    usable = ResetChallenge.query.filter(ResetChallenge.token == token,
+        ResetChallenge.issued > int(time.time()) - 300, ResetChallenge.attempts < 5)
+    if not token or not usable.update({ResetChallenge.attempts: ResetChallenge.attempts + 1}, synchronize_session=False):
+        return jsonify(success=False, message='验证码已失效，请重新获取'), 400
+    challenge = ResetChallenge.query.filter_by(token=token).one()
+    if not hmac.compare_digest(challenge.digest, reset_digest(token, data['code'].strip())):
         db.session.commit()
-        log_action(user.username, "通过邮箱重置了密码", request)
-        session.pop('reset_code', None)
-        session.pop('reset_id', None)
-        session.pop('reset_time', None)
-        return jsonify({"success": True, "message": f"密码已成功重置为您的学号【{user.username}】，请返回登录！"})
-        
-    return jsonify({"success": False, "message": "用户不存在"})
+        return jsonify(success=False, message='验证码错误'), 400
+    user = db.get_or_404(User, challenge.user_id)
+    user.password_hash = generate_password_hash(password)
+    db.session.delete(challenge)
+    db.session.commit()
+    session.pop('reset_token', None)
+    log_action(user.username, "通过邮箱重置了密码", request)
+    return jsonify(success=True, message='密码已重置，请使用新密码登录。')
 
-@app.route('/logout')
+
+def reset_digest(token, code):
+    return hmac.digest(app.secret_key.encode(), (token + ':' + code).encode(), 'sha256').hex()
+@app.post('/logout')
 @login_required
 def logout():
     logout_user()
@@ -615,6 +492,7 @@ def change_password():
             flash('新密码不能与原密码相同！', 'error')
             return redirect(url_for('change_password'))
 
+        ResetChallenge.query.filter_by(user_id=current_user.id).delete()
         current_user.password_hash = generate_password_hash(new_pwd.strip())
         db.session.commit()
         log_action(current_user.username, "修改了登录密码", request)
@@ -632,11 +510,26 @@ def submission_count():
     total = Submission.query.count()
     return jsonify({"total": total})
 
+def roles_required(*roles):
+    def decorate(view):
+        @wraps(view)
+        @login_required
+        def checked(*args, **kwargs):
+            if current_user.role not in roles:
+                return "无权限访问", 403
+            return view(*args, **kwargs)
+        return checked
+    return decorate
+
+
+admin_required = roles_required('admin')
+assignment_manager_required = roles_required('admin', 'teacher')
+
+
 @app.route('/admin/toggle_maintenance', methods=['POST'])
-@login_required
+@admin_required
 def toggle_maintenance():
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    config = SystemConfig.query.first()
+    config = system_config()
     if config:
         config.message = request.form.get('message', config.message).strip()
         start_str = request.form.get('start_time')
@@ -661,114 +554,87 @@ def toggle_maintenance():
     return redirect(url_for('admin'))
 
 @app.route('/admin/upload_materials/<int:assignment_id>', methods=['POST'])
-@login_required
+@assignment_manager_required
 def upload_materials(assignment_id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    a = Assignment.query.get(assignment_id)
+    db.session.execute(db.text('BEGIN IMMEDIATE'))
+    a = db.session.get(Assignment, assignment_id)
     if not a: return "作业不存在", 404
     
     material_files = request.files.getlist('material_files')
-    saved_materials = a.materials.split(',') if a.materials else []
-    
-    for mat in material_files:
-        if mat and mat.filename != '':
-            ext_m = os.path.splitext(mat.filename)[1].lower()
-            safe_m_name = f"mat_{a.id}_{mat.filename}"
-            for char in ['\\', '/', ':', '*', '?', '"', '<', '>', '|', '\n', '\r']:
-                safe_m_name = safe_m_name.replace(char, '')
-            
-            mat.save(os.path.join(app.config['UPLOAD_FOLDER'], safe_m_name))
-            if safe_m_name not in saved_materials:
-                saved_materials.append(safe_m_name)
-                
-    if saved_materials:
-        a.materials = ",".join(saved_materials)
-        db.session.commit()
+    save_materials(a, material_files)
     
     flash('材料补传成功！', 'success')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
 
-@app.route('/admin/delete_material/<int:assignment_id>/<path:filename>')
-@login_required
+@app.post('/admin/delete_material/<int:assignment_id>/<path:filename>')
+@assignment_manager_required
 def delete_material(assignment_id, filename):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    a = Assignment.query.get(assignment_id)
+    db.session.execute(db.text('BEGIN IMMEDIATE'))
+    a = db.session.get(Assignment, assignment_id)
     if a and a.materials:
-        mats = a.materials.split(',')
+        mats = a.material_names
         if filename in mats:
             mats.remove(filename)
-            a.materials = ",".join(mats) if mats else None
+            a.set_materials(mats)
             db.session.commit()
             
-            filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-            if os.path.exists(filepath):
-                os.remove(filepath)
+            remove_unused(filename)
                 
             flash('材料已成功删除', 'success')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
+
+def create_assignment():
+    valid_classes = {c for c, in db.session.query(User.class_name).filter(
+        User.role.in_(['student', 'admin']), User.username != 'admin').distinct()}
+    upload_limit = read_upload_limit()
+    if upload_limit is None:
+        return redirect(url_for(request.endpoint))
+    title = request.form.get('title')
+    deadline_str = request.form.get('deadline')
+    target_class = request.form.get('target_class', '').strip()
+    check_keyword = request.form.get('check_keyword', '').strip()
+
+    if not target_class:
+        flash('发布失败：目标班级不能为空！如果要发给所有人，请填“全部班级”。', 'error')
+        return redirect(url_for(request.endpoint))
+
+    if title and deadline_str:
+        try:
+            deadline = datetime.strptime(deadline_str, '%Y-%m-%dT%H:%M')
+        except ValueError:
+            flash('截止时间格式错误。', 'error')
+            return redirect(url_for(request.endpoint))
+
+        if deadline < get_bj_time():
+            flash('🚨 发布失败：截止时间不能早于当前时间，请重新选择！', 'error')
+            return redirect(url_for(request.endpoint))
+
+        if target_class != '全部班级' and target_class not in valid_classes:
+            flash(f'⚠️ 发布失败：系统里不存在名为 [{target_class}] 的班级，请检查是否打错字！', 'error')
+            return redirect(url_for(request.endpoint))
+
+        new_assignment = Assignment(
+            title=title,
+            deadline=deadline,
+            class_name=target_class,
+            upload_limit_mb=upload_limit,
+            use_major_filename=request.form.get('use_major_filename') == '1',
+            check_keyword=check_keyword if check_keyword else None,
+            publish_time=get_bj_time()
+        )
+        db.session.add(new_assignment)
+
+        db.session.flush()
+        save_materials(new_assignment, request.files.getlist('material_files'))
+        flash('作业创建成功！', 'success')
+    return redirect(url_for(request.endpoint))
+
 
 @app.route('/admin', methods=['GET', 'POST'])
-@login_required
+@admin_required
 def admin():
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    
-    all_users = User.query.all()
-    valid_classes = sorted(list(set([u.class_name for u in all_users if u.role in ['student', 'admin'] and u.username != 'admin' and u.class_name])))
-
     if request.method == 'POST' and 'create_assignment' in request.form:
-        upload_limit = read_upload_limit()
-        if upload_limit is None:
-            return redirect(url_for(request.endpoint))
-        title = request.form.get('title')
-        deadline_str = request.form.get('deadline')
-        target_class = request.form.get('target_class', '').strip()
-        check_keyword = request.form.get('check_keyword', '').strip()
-        
-        if not target_class:
-            flash('发布失败：目标班级不能为空！如果要发给所有人，请填“全部班级”。', 'error')
-            return redirect(url_for('admin'))
-
-        if title and deadline_str:
-            deadline = datetime.strptime(deadline_str, '%Y-%m-%dT%H:%M')
-            
-            if deadline < get_bj_time():
-                flash('🚨 发布失败：截止时间不能早于当前时间，请重新选择！', 'error')
-                return redirect(url_for('admin'))
-                
-            if target_class != '全部班级' and target_class not in valid_classes:
-                flash(f'⚠️ 发布失败：系统里不存在名为 [{target_class}] 的班级，请检查是否打错字！', 'error')
-                return redirect(url_for('admin'))
-
-            new_assignment = Assignment(
-                title=title, 
-                deadline=deadline, 
-                class_name=target_class,
-                upload_limit_mb=upload_limit,
-                use_major_filename=request.form.get('use_major_filename') == '1',
-                check_keyword=check_keyword if check_keyword else None,
-                publish_time=get_bj_time()
-            )
-            db.session.add(new_assignment)
-            db.session.commit()
-
-            material_files = request.files.getlist('material_files')
-            saved_materials = []
-            
-            for mat in material_files:
-                if mat and mat.filename != '':
-                    ext_m = os.path.splitext(mat.filename)[1].lower()
-                    safe_m_name = f"mat_{new_assignment.id}_{mat.filename}"
-                    for char in ['\\', '/', ':', '*', '?', '"', '<', '>', '|', '\n', '\r']:
-                        safe_m_name = safe_m_name.replace(char, '')
-                    
-                    mat.save(os.path.join(app.config['UPLOAD_FOLDER'], safe_m_name))
-                    saved_materials.append(safe_m_name)
-            
-            if saved_materials:
-                new_assignment.materials = ",".join(saved_materials)
-                db.session.commit()
-
-            flash('作业创建成功！', 'success')
+        return create_assignment()
             
     if request.method == 'POST' and 'batch_import' in request.form:
         student_data = request.form.get('student_data')
@@ -851,6 +717,8 @@ def admin():
                     ):
                         existing_user.email = None
                         cleared_email_count += 1
+                    if old_email != (existing_user.email or ''):
+                        ResetChallenge.query.filter_by(user_id=existing_user.id).delete()
                     if major:
                         existing_user.major = major
                     existing_user.class_name = class_name
@@ -865,9 +733,10 @@ def admin():
         flash(summary, 'success' if count or updated_count else 'error')
 
     if request.method == 'POST' and 'change_password' in request.form:
-        user = User.query.get(request.form.get('user_id'))
+        user = db.session.get(User, request.form.get('user_id'))
         action = request.form.get('action')
-        if user:
+        if user and user.role != 'admin' and user.username != 'admin':
+            ResetChallenge.query.filter_by(user_id=user.id).delete()
             if action == 'reset':
                 user.password_hash = generate_password_hash(user.username)
                 db.session.commit()
@@ -890,14 +759,17 @@ def admin():
     need_backup = []
     now_bj = get_bj_time()
     
+    grouped = defaultdict(list)
+    for submission in Submission.query.all():
+        grouped[submission.assignment_id].append(submission)
     for a in assignments:
-        subs = Submission.query.filter_by(assignment_id=a.id).all()
-        submitted_ids = [s.student_id for s in subs]
+        subs = grouped[a.id]
+        submitted_ids = {s.student_id for s in subs}
         
         for sub in subs:
             sub.class_name = student_class_map.get(sub.student_id, '默认班级')
             filepath = os.path.join(app.config['UPLOAD_FOLDER'], sub.file_name)
-            sub.file_exists = os.path.exists(filepath)
+            sub.file_exists = not sub.is_cleared and os.path.exists(filepath)
             sub_time_bj = sub.submit_time + timedelta(hours=8)
             sub.is_late = sub_time_bj > a.deadline
         
@@ -927,8 +799,8 @@ def admin():
             need_backup.append(a.title)
 
     pa_stats = get_pa_stats()
-    current_total_subs = Submission.query.count()
-    sys_config = SystemConfig.query.first()
+    current_total_subs = sum(map(len, grouped.values()))
+    sys_config = system_config()
     action_logs = ActionLog.query.order_by(ActionLog.id.desc()).limit(50).all()
 
     return render_template('admin.html', 
@@ -945,23 +817,34 @@ def admin():
                            action_logs=action_logs)
 
 @app.route('/admin/export_summary')
-@login_required
+@assignment_manager_required
 def export_summary():
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
     
     users = User.query.order_by(User.class_name.asc(), User.username.asc()).all()
     assignments = Assignment.query.order_by(Assignment.id.asc()).all()
     all_classes = sorted(list(set([u.class_name for u in users if u.role in ['student', 'admin'] and u.username != 'admin' and u.class_name])))
     
+    now_bj = get_bj_time()
+
+    submitted = {(s.assignment_id, s.student_id): s for s in Submission.query.all()}
+    archive = tempfile.TemporaryFile()
+    try:
+        write_summary(archive, users, assignments, all_classes, submitted, now_bj)
+        archive.seek(0)
+        return send_file(archive, mimetype='application/zip', as_attachment=True,
+                         download_name=f"分班作业总表_{now_bj:%Y%m%d}.zip")
+    except Exception:
+        archive.close()
+        raise
+
+
+def write_summary(archive, users, assignments, all_classes, submitted, now_bj):
     style_submitted = {'font': Font(color="000000")} 
     style_late = {'font': Font(color="000000")} 
     style_pending = {'font': Font(color="ED7D31", bold=True)} 
     style_overdue = {'fill': PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid"), 'font': Font(color="9C0006", bold=True)}
     
-    now_bj = get_bj_time()
-
-    memory_file = io.BytesIO()
-    with zipfile.ZipFile(memory_file, 'w', zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as zf:
         for cls in all_classes:
             students = [u for u in users if u.role in ['student', 'admin'] and u.username != 'admin' and u.class_name == cls]
             if not students: continue
@@ -969,7 +852,7 @@ def export_summary():
             
             wb = openpyxl.Workbook()
             ws = wb.active
-            ws.title = f"{cls}班总表"
+            ws.title = re.sub(r'[\[\]]', '_', filename_part(cls))[:28] + '班总表'
             header = ['学号', '姓名'] + [a.title for a in cls_assignments]
             ws.append(header)
             header_fill = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
@@ -983,7 +866,7 @@ def export_summary():
                 col_styles = [] 
                 for a in cls_assignments:
                     is_overdue = now_bj > a.deadline
-                    sub = Submission.query.filter_by(assignment_id=a.id, student_id=stu.username).first()
+                    sub = submitted.get((a.id, stu.username))
                     if sub:
                         sub_time_bj = sub.submit_time + timedelta(hours=8)
                         if sub_time_bj > a.deadline:
@@ -1015,98 +898,83 @@ def export_summary():
                     except: pass
                 ws.column_dimensions[column_letter].width = max_length + 4
                 
-            excel_stream = io.BytesIO()
-            wb.save(excel_stream)
-            excel_stream.seek(0)
-            zf.writestr(f"{cls}_作业总表.xlsx", excel_stream.getvalue())
+            with zf.open(f"{filename_part(cls)}_作业总表.xlsx", "w") as excel_stream:
+                wb.save(excel_stream)
             
-    memory_file.seek(0)
-    return send_file(memory_file, mimetype='application/zip', as_attachment=True, download_name=f"分班作业总表_{get_bj_time().strftime('%Y%m%d')}.zip")
 
-@app.route('/admin/toggle_archive/<int:assignment_id>')
-@login_required
+@app.post('/admin/toggle_archive/<int:assignment_id>')
+@assignment_manager_required
 def toggle_archive(assignment_id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    a = Assignment.query.get(assignment_id)
+    a = db.session.get(Assignment, assignment_id)
     if a:
         if not a.is_archived:
             now_bj = get_bj_time()
             is_closed = a.is_forced_closed or (now_bj > a.deadline and not a.is_active)
             if not is_closed:
                 flash('🚨 归档失败：该作业目前仍在开放中！请先点击【强制截止】或等待截止时间结束，再进行归档整理。', 'error')
-                return redirect(request.referrer or url_for('admin'))
+                return redirect(url_for(current_user.role))
         
         a.is_archived = not a.is_archived
         db.session.commit()
         status = "已归档" if a.is_archived else "已取消归档"
         flash(f'作业 [{a.title}] {status}', 'success')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
 
-@app.route('/admin/delete_user/<int:user_id>')
-@login_required
+@app.post('/admin/delete_user/<int:user_id>')
+@admin_required
 def delete_user(user_id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    user = User.query.get(user_id)
-    if user and user.username != 'admin' and user.username != current_user.username:
+    user = db.session.get(User, user_id)
+    if user and user.role != 'admin' and user.username != 'admin' and user.id != current_user.id:
+        ResetChallenge.query.filter_by(user_id=user.id).delete()
         db.session.delete(user)
         db.session.commit()
         flash(f'用户 {user.name} 已删除', 'success')
     return redirect(url_for('admin'))
 
-@app.route('/admin/delete_assignment/<int:id>')
-@login_required
+@app.post('/admin/delete_assignment/<int:id>')
+@assignment_manager_required
 def delete_assignment(id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    a = Assignment.query.get(id)
+    db.session.execute(db.text("BEGIN IMMEDIATE"))
+    a = db.session.get(Assignment, id)
     if a:
         subs = Submission.query.filter_by(assignment_id=id).all()
         if len(subs) > 0 and len(subs) > a.last_download_count:
             flash('🚨 危险操作被拦截：该作业还有未打包下载的文件，为防止数据丢失，禁止删除！请先打包下载。', 'error')
-            return redirect(request.referrer or url_for('admin'))
+            return redirect(url_for(current_user.role))
 
+        names = [s.file_name for s in subs] + a.material_names
         for sub in subs:
-            filepath = os.path.join(app.config['UPLOAD_FOLDER'], sub.file_name)
-            if os.path.exists(filepath): os.remove(filepath)
             db.session.delete(sub)
-            
-        if a.materials:
-            for mat_name in a.materials.split(','):
-                mat_path = os.path.join(app.config['UPLOAD_FOLDER'], mat_name)
-                if os.path.exists(mat_path):
-                    os.remove(mat_path)
-
         db.session.delete(a)
         db.session.commit()
+        for name in names:
+            remove_unused(name)
         flash('作业及所有材料、提交文件已彻底删除', 'success')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
 
-@app.route('/admin/clear_files/<int:assignment_id>')
-@login_required
+@app.post('/admin/clear_files/<int:assignment_id>')
+@assignment_manager_required
 def clear_files(assignment_id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    a = Assignment.query.get(assignment_id)
+    db.session.execute(db.text("BEGIN IMMEDIATE"))
+    a = db.get_or_404(Assignment, assignment_id)
     subs = Submission.query.filter_by(assignment_id=assignment_id).all()
     count = 0
     
     if len(subs) > a.last_download_count:
         flash('🚨 危险操作被拦截：该作业还有未打包下载的文件，为防止数据丢失，禁止清空！请先打包下载。', 'error')
-        return redirect(request.referrer or url_for('admin'))
+        return redirect(url_for(current_user.role))
 
+    names = [s.file_name for s in subs]
     for sub in subs:
-        filepath = os.path.join(app.config['UPLOAD_FOLDER'], sub.file_name)
-        if os.path.exists(filepath):
-            os.remove(filepath)
-            count += 1
         sub.is_cleared = True
-    
     db.session.commit()
+    count = sum(remove_unused(name) for name in names)
     flash(f'已清空 {count} 个物理文件，已交名单和记录已保留！', 'success')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
 
-@app.route('/admin/mark_lost_as_cleared/<int:assignment_id>')
-@login_required
+@app.post('/admin/mark_lost_as_cleared/<int:assignment_id>')
+@assignment_manager_required
 def mark_lost_as_cleared(assignment_id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
     subs = Submission.query.filter_by(assignment_id=assignment_id).all()
     fixed_count = 0
     for sub in subs:
@@ -1116,13 +984,12 @@ def mark_lost_as_cleared(assignment_id):
             fixed_count += 1
     db.session.commit()
     flash(f'已将 {fixed_count} 个丢失的文件记录标记为“管理员已清理”，名单已保留。', 'success')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
 
-@app.route('/admin/toggle_assignment/<int:id>')
-@login_required
+@app.post('/admin/toggle_assignment/<int:id>')
+@assignment_manager_required
 def toggle_assignment(id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    a = Assignment.query.get(id)
+    a = db.session.get(Assignment, id)
     if a:
         if a.is_active:
             a.is_active = False
@@ -1131,36 +998,33 @@ def toggle_assignment(id):
             a.is_forced_closed = False 
         db.session.commit()
         flash(f'作业 [{a.title}] 状态已切换', 'success')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
 
-@app.route('/admin/force_close/<int:assignment_id>')
-@login_required
+@app.post('/admin/force_close/<int:assignment_id>')
+@assignment_manager_required
 def force_close(assignment_id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    a = Assignment.query.get(assignment_id)
+    a = db.session.get(Assignment, assignment_id)
     if a:
         a.is_active = False
         a.is_forced_closed = True
         db.session.commit()
         flash(f'作业 [{a.title}] 已强制截止', 'success')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
 
-@app.route('/admin/cancel_force_close/<int:assignment_id>')
-@login_required
+@app.post('/admin/cancel_force_close/<int:assignment_id>')
+@assignment_manager_required
 def cancel_force_close(assignment_id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    a = Assignment.query.get(assignment_id)
+    a = db.session.get(Assignment, assignment_id)
     if a:
         a.is_forced_closed = False
         db.session.commit()
         flash(f'作业 [{a.title}] 已解除强制截止', 'success')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
 
 @app.route('/admin/update_deadline/<int:assignment_id>', methods=['POST'])
-@login_required
+@assignment_manager_required
 def update_deadline(assignment_id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    a = Assignment.query.get(assignment_id)
+    a = db.session.get(Assignment, assignment_id)
     new_time_str = request.form.get('new_deadline')
     if a and new_time_str:
         try:
@@ -1168,7 +1032,7 @@ def update_deadline(assignment_id):
             
             if new_time < get_bj_time():
                 flash('🚨 修改失败：截止时间不能早于当前时间！', 'error')
-                return redirect(request.referrer or url_for('admin'))
+                return redirect(url_for(current_user.role))
 
             a.deadline = new_time
             a.is_forced_closed = False 
@@ -1177,13 +1041,12 @@ def update_deadline(assignment_id):
             flash(f'作业 [{a.title}] 截止时间已更新', 'success')
         except Exception:
             flash('时间格式错误，更新失败', 'error')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
 
 @app.route('/admin/update_class/<int:assignment_id>', methods=['POST'])
-@login_required
+@assignment_manager_required
 def update_class(assignment_id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    a = Assignment.query.get(assignment_id)
+    a = db.session.get(Assignment, assignment_id)
     new_class = request.form.get('new_class', '').strip()
     if a:
         if not new_class:
@@ -1191,13 +1054,11 @@ def update_class(assignment_id):
         a.class_name = new_class
         db.session.commit()
         flash(f'作业 [{a.title}] 目标班级已修改为: {new_class}', 'success')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
 
 @app.post('/admin/update_upload_limit/<int:assignment_id>')
-@login_required
+@assignment_manager_required
 def update_upload_limit(assignment_id):
-    if current_user.role not in ['admin', 'teacher']:
-        return "无权限访问", 403
     assignment = db.get_or_404(Assignment, assignment_id)
     limit = read_upload_limit()
     if limit is not None:
@@ -1208,10 +1069,8 @@ def update_upload_limit(assignment_id):
 
 
 @app.route('/admin/update_naming/<int:assignment_id>', methods=['POST'])
-@login_required
+@assignment_manager_required
 def update_naming(assignment_id):
-    if current_user.role not in ['admin', 'teacher']:
-        return "无权限访问", 403
     assignment = db.get_or_404(Assignment, assignment_id)
     assignment.use_major_filename = request.form.get('use_major_filename') == '1'
     db.session.commit()
@@ -1219,10 +1078,9 @@ def update_naming(assignment_id):
     return redirect(url_for(current_user.role))
 
 @app.route('/admin/update_keyword/<int:assignment_id>', methods=['POST'])
-@login_required
+@assignment_manager_required
 def update_keyword(assignment_id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    a = Assignment.query.get(assignment_id)
+    a = db.session.get(Assignment, assignment_id)
     new_keyword = request.form.get('new_keyword', '').strip()
     if a:
         a.check_keyword = new_keyword[:50] if new_keyword else None
@@ -1231,87 +1089,30 @@ def update_keyword(assignment_id):
             flash(f'作业 [{a.title}] 的必含词已更新为: {a.check_keyword}', 'success')
         else:
             flash(f'作业 [{a.title}] 的必含词已清除（不再校验）', 'success')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
 
-@app.route('/admin/delete_submission/<int:submission_id>')
-@login_required
+@app.post('/admin/delete_submission/<int:submission_id>')
+@assignment_manager_required
 def delete_submission(submission_id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限访问", 403
-    sub = Submission.query.get(submission_id)
+    sub = db.session.get(Submission, submission_id)
     if sub:
-        filepath = os.path.join(app.config['UPLOAD_FOLDER'], sub.file_name)
-        if os.path.exists(filepath): os.remove(filepath)
-        db.session.delete(sub)
-        db.session.commit()
+        remove_submission(sub)
         flash(f'已删除 {sub.student_name} 的提交记录。', 'success')
-    return redirect(request.referrer or url_for('admin'))
+    return redirect(url_for(current_user.role))
 
 @app.route('/teacher', methods=['GET', 'POST'])
 @login_required
 def teacher():
     if current_user.role != 'teacher': return "无权限访问", 403
     
-    all_users = User.query.all()
-    valid_classes = sorted(list(set([u.class_name for u in all_users if u.role in ['student', 'admin'] and u.username != 'admin' and u.class_name])))
-
     if request.method == 'POST' and 'create_assignment' in request.form:
-        upload_limit = read_upload_limit()
-        if upload_limit is None:
-            return redirect(url_for(request.endpoint))
-        title = request.form.get('title')
-        deadline_str = request.form.get('deadline')
-        target_class = request.form.get('target_class', '').strip()
-        check_keyword = request.form.get('check_keyword', '').strip()
-        
-        if not target_class:
-            flash('发布失败：目标班级不能为空！如果要发给所有人，请填“全部班级”。', 'error')
-            return redirect(url_for('teacher'))
-
-        if title and deadline_str:
-            deadline = datetime.strptime(deadline_str, '%Y-%m-%dT%H:%M')
-            
-            if deadline < get_bj_time():
-                flash('🚨 发布失败：截止时间不能早于当前时间，请重新选择！', 'error')
-                return redirect(url_for('teacher'))
-                
-            if target_class != '全部班级' and target_class not in valid_classes:
-                flash(f'⚠️ 发布失败：系统里不存在名为 [{target_class}] 的班级，请检查是否打错字！', 'error')
-                return redirect(url_for('teacher'))
-
-            new_assignment = Assignment(
-                title=title, 
-                deadline=deadline, 
-                class_name=target_class,
-                upload_limit_mb=upload_limit,
-                use_major_filename=request.form.get('use_major_filename') == '1',
-                check_keyword=check_keyword if check_keyword else None,
-                publish_time=get_bj_time()
-            )
-            db.session.add(new_assignment)
-            db.session.commit()
-
-            material_files = request.files.getlist('material_files')
-            saved_materials = []
-            
-            for mat in material_files:
-                if mat and mat.filename != '':
-                    ext_m = os.path.splitext(mat.filename)[1].lower()
-                    safe_m_name = f"mat_{new_assignment.id}_{mat.filename}"
-                    for char in ['\\', '/', ':', '*', '?', '"', '<', '>', '|', '\n', '\r']:
-                        safe_m_name = safe_m_name.replace(char, '')
-                    
-                    mat.save(os.path.join(app.config['UPLOAD_FOLDER'], safe_m_name))
-                    saved_materials.append(safe_m_name)
-            
-            if saved_materials:
-                new_assignment.materials = ",".join(saved_materials)
-                db.session.commit()
-
-            flash('作业创建成功！', 'success')
-            return redirect(url_for('teacher'))
+        return create_assignment()
 
     assignments = Assignment.query.order_by(Assignment.id.desc()).all()
     submissions = Submission.query.all()
+    grouped = defaultdict(list)
+    for submission in submissions:
+        grouped[submission.assignment_id].append(submission)
     
     all_students = User.query.filter(User.role.in_(['student', 'admin']), User.username != 'admin').all()
     student_class_map = {u.username: u.class_name for u in all_students}
@@ -1320,13 +1121,13 @@ def teacher():
     now_bj = get_bj_time()
     report = {}
     for a in assignments:
-        sub_list = [s for s in submissions if s.assignment_id == a.id]
-        submitted_ids = [s.student_id for s in sub_list]
+        sub_list = grouped[a.id]
+        submitted_ids = {s.student_id for s in sub_list}
         
         for sub in sub_list:
             sub.class_name = student_class_map.get(sub.student_id, '默认班级')
             filepath = os.path.join(app.config['UPLOAD_FOLDER'], sub.file_name)
-            sub.file_exists = os.path.exists(filepath)
+            sub.file_exists = not sub.is_cleared and os.path.exists(filepath)
             sub_time_bj = sub.submit_time + timedelta(hours=8)
             sub.is_late = sub_time_bj > a.deadline
         
@@ -1342,7 +1143,7 @@ def teacher():
             
         report[a.id] = {'submitted': sub_list, 'not_submitted': not_submitted}
         
-    current_total_subs = Submission.query.count()
+    current_total_subs = len(submissions)
     return render_template('teacher.html', assignments=assignments, report=report, now=now_bj, current_total_subs=current_total_subs, all_classes=all_classes)
 
 @app.route('/student', methods=['GET', 'POST'])
@@ -1357,14 +1158,13 @@ def student():
         assignment_id = request.form.get('assignment_id')
         file = request.files.get('file')
         g.upload_stage = '读取作业设置'
-        assignment = Assignment.query.get(assignment_id)
+        assignment = db.session.get(Assignment, assignment_id)
         force_submit = request.form.get('force_submit')
         
-        now_bj = get_bj_time()
         if not assignment or (assignment.class_name != '全部班级' and assignment.class_name != current_user.class_name):
             return jsonify({"success": False, "message": "越权操作：该作业不属于你的班级！"}), 403
             
-        if assignment.is_forced_closed or (now_bj > assignment.deadline and not assignment.is_active):
+        if not assignment.accepts(current_user):
             return jsonify({"success": False, "message": "该作业已截止提交！"}), 403
 
         ext = os.path.splitext(file.filename)[1].lower() if file else ''
@@ -1377,41 +1177,21 @@ def student():
                 return jsonify({"success": False, "message": f"本次作业的文件不能超过 {assignment.upload_limit_mb} MB。"}), 413
 
             if ext in ['.doc', '.docx']:
-                file_bytes = file.read()
-                file.stream.seek(0)
-                
-                text_content, has_macro = extract_text_from_word(file_bytes)
+                matched, has_macro = inspect_word(file.stream, assignment.check_keyword if not force_submit else None)
                 
                 if has_macro:
                     return jsonify({"success": False, "message": "安全拦截：检测到文件包含恶意宏，已被拒绝提交！"}), 400
                 
                 if assignment.check_keyword and not force_submit:
-                    clean_text = re.sub(r'\s+', '', text_content)
-                    if assignment.check_keyword not in clean_text:
+                    if not matched:
                         return jsonify({
                             "success": False, 
                             "warning": True, 
                             "message": f"系统检测到您的 Word 文件中似乎没有包含【{assignment.check_keyword}】。\n\n可能传错了文件。\n\n如果确认无误，请点击“确定”继续提交。"
                         }), 400
 
-            safe_title = assignment.title
-            for char in ['\\', '/', ':', '*', '?', '"', '<', '>', '|', '\n', '\r']:
-                safe_title = safe_title.replace(char, '')
-            filename = f"{current_user.username}_{current_user.name}_{safe_title}{ext}"
-            
-            g.upload_stage = '保存作业文件'
-            file.save(os.path.join(app.config['UPLOAD_FOLDER'], filename))
-
-            g.upload_stage = '更新提交记录'
-            old_sub = Submission.query.filter_by(assignment_id=assignment_id, student_id=current_user.username).first()
-            if old_sub:
-                old_path = os.path.join(app.config['UPLOAD_FOLDER'], old_sub.file_name)
-                if old_sub.file_name != filename and os.path.exists(old_path):
-                    os.remove(old_path)
-                db.session.delete(old_sub)
-            
-            db.session.add(Submission(assignment_id=assignment_id, student_id=current_user.username, student_name=current_user.name, file_name=filename, is_cleared=False))
-            db.session.commit()
+            g.upload_stage = '保存提交'
+            save_submission(assignment, current_user._get_current_object(), file, ext)
             
             log_action(current_user.username, f"提交了《{assignment.title}》 (ID:{assignment_id})", request)
             
@@ -1427,7 +1207,7 @@ def student():
     
     for s in my_subs.values():
         filepath = os.path.join(app.config['UPLOAD_FOLDER'], s.file_name)
-        s.file_exists = os.path.exists(filepath)
+        s.file_exists = not s.is_cleared and os.path.exists(filepath)
         
     now_bj = get_bj_time()
 
@@ -1438,7 +1218,7 @@ def student():
 
     for a in assignments:
         sub = my_subs.get(a.id)
-        is_expired = a.is_forced_closed or (now_bj > a.deadline and not a.is_active)
+        is_expired = not a.accepts(current_user, now_bj)
         
         if sub:
             submitted_assignments.append(a)
@@ -1473,20 +1253,18 @@ def student():
                            overdue_count=overdue_count,
                            percent=percent)
 
-@app.route('/student/delete/<int:assignment_id>')
+@app.post('/student/delete/<int:assignment_id>')
 @login_required
 def student_delete(assignment_id):
     if current_user.role not in ['student', 'admin']: return "无权限访问", 403
+    db.session.execute(db.text("BEGIN IMMEDIATE"))
     sub = Submission.query.filter_by(assignment_id=assignment_id, student_id=current_user.username).first()
     if sub:
-        assignment = Assignment.query.get(assignment_id)
-        title = assignment.title if assignment else "未知作业"
-        
-        filepath = os.path.join(app.config['UPLOAD_FOLDER'], sub.file_name)
-        if os.path.exists(filepath): os.remove(filepath)
-        db.session.delete(sub)
-        db.session.commit()
-        
+        assignment = db.get_or_404(Assignment, assignment_id)
+        if sub.is_cleared or not assignment.accepts(current_user):
+            return "作业已关闭、已清理或不属于你的班级", 403
+        title = assignment.title
+        remove_submission(sub)
         log_action(current_user.username, f"撤回了《{title}》 (ID:{assignment_id})", request)
         
         flash('提交已撤回，你可以重新上传了。', 'success')
@@ -1495,210 +1273,66 @@ def student_delete(assignment_id):
 @app.route('/download/<filename>')
 @login_required
 def download_file(filename):
-    filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-    if not os.path.exists(filepath):
-        flash('文件不存在或已被清理！', 'error')
-        return redirect(request.referrer or url_for('index'))
-
-    submissions = Submission.query.filter_by(file_name=filename)
-    if current_user.role not in ['admin', 'teacher']:
-        sub = submissions.filter_by(student_id=current_user.username).first()
-        is_material = filename.startswith('mat_')
-        
-        if not sub and not is_material:
-            flash('安全拦截：你无权下载其他人的作业！', 'error')
-            return redirect(request.referrer or url_for('index'))
-
+    staff = current_user.role in ('admin', 'teacher')
+    mat = re.match(r'^mat_([0-9]{1,18})_', filename)
+    if mat:
+        assignment = db.get_or_404(Assignment, int(mat[1]))
+        if filename not in assignment.material_names or (not staff and assignment.class_name not in ('全部班级', current_user.class_name)):
+            return '无权限访问', 403
+        name = filename.split('_', 2)[2]
     else:
-        sub = submissions.first()
+        matches = Submission.query.filter_by(file_name=filename, is_cleared=False).limit(2).all()
+        if len(matches) != 1:
+            return '文件不存在或旧记录重名，请联系管理员核实', 404
+        sub = matches[0]
+        if not staff and sub.student_id != current_user.username:
+            return '无权限访问', 403
+        assignment = db.get_or_404(Assignment, sub.assignment_id)
+        student = User.query.filter_by(username=sub.student_id).first()
+        name = sub.download_name(assignment, student)
+    return send_from_directory(app.config['UPLOAD_FOLDER'], filename, as_attachment=True, download_name=name)
 
-    download_name = filename
-    if sub:
-        assignment = db.session.get(Assignment, sub.assignment_id)
-        if assignment and assignment.use_major_filename:
-            student = User.query.filter_by(username=sub.student_id).first()
-            download_name = sub.download_name(assignment, student)
-    return send_from_directory(app.config['UPLOAD_FOLDER'], filename, as_attachment=True, download_name=download_name)
 
-# ==========================================
-# 优化：带有压缩的打包下载逻辑
-# ==========================================
-@app.route('/download_zip/<int:assignment_id>')
-@login_required
+def remove_submission(sub):
+    name = sub.file_name
+    db.session.delete(sub)
+    db.session.commit()
+    remove_unused(name)
+
+
+@app.post('/download_zip/<int:assignment_id>')
+@assignment_manager_required
 def download_zip(assignment_id):
-    if current_user.role not in ['admin', 'teacher']: return "无权限", 403
-    assignment = Assignment.query.get(assignment_id)
+    assignment = db.get_or_404(Assignment, assignment_id)
     subs = Submission.query.filter_by(assignment_id=assignment_id).all()
     
     if not subs:
         flash('该作业暂无学生提交，无法打包。', 'error')
-        return redirect(request.referrer or url_for('index'))
+        return redirect(url_for('index'))
 
-    assignment.last_download_count = len(subs)
-    db.session.commit()
-
-    temp_zip = tempfile.NamedTemporaryFile(delete=False, suffix='.zip')
-    temp_zip_path = temp_zip.name
-    temp_zip.close()
-
+    archive = tempfile.TemporaryFile()
     try:
-        with zipfile.ZipFile(temp_zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-            all_students = User.query.filter(User.role.in_(['student', 'admin']), User.username != 'admin').all()
-            students_by_id = {u.username: u for u in all_students}
-            
-            if assignment.class_name != '全部班级':
-                target_students = [s for s in all_students if s.class_name == assignment.class_name]
-                sub_ids = [s.student_id for s in subs]
-                not_sub = [f"{s.username}-{s.name}" for s in target_students if s.username not in sub_ids]
-                
-                submitted_lines = []
-                for s in subs:
-                    sub_time_bj = s.submit_time + timedelta(hours=8)
-                    filepath = os.path.join(app.config['UPLOAD_FOLDER'], s.file_name)
-                    file_exists = os.path.exists(filepath)
-                    
-                    if sub_time_bj > assignment.deadline:
-                        late_tag = " (补交)"
-                    elif not file_exists:
-                        late_tag = " (已清理)" if s.is_cleared else " (文件丢失)"
-                    else:
-                        late_tag = ""
-                        
-                    submitted_lines.append(f"{s.student_id}-{s.student_name}{late_tag}")
-                
-                list_content = f"【{assignment.title}】(目标: {assignment.class_name})\n\n已交名单({len(subs)}人):\n" + "\n".join(submitted_lines)
-                list_content += f"\n\n未交名单({len(not_sub)}人):\n" + "\n".join(not_sub)
-                zf.writestr('名单汇总.txt', list_content.encode('utf-8'))
-                
-                for sub in subs:
-                    filepath = os.path.join(app.config['UPLOAD_FOLDER'], sub.file_name)
-                    if os.path.exists(filepath):
-                        zf.write(filepath, sub.download_name(assignment, students_by_id.get(sub.student_id)))
-            else:
-                classes_involved = sorted(list(set([u.class_name for u in all_students if u.class_name])))
-                
-                for cls in classes_involved:
-                    folder = filename_part(cls)
-                    cls_students = [s for s in all_students if s.class_name == cls]
-                    cls_subs = [s for s in subs if s.student_id in students_by_id and students_by_id[s.student_id].class_name == cls]
-                    cls_sub_ids = [s.student_id for s in cls_subs]
-                    cls_not_sub = [f"{s.username}-{s.name}" for s in cls_students if s.username not in cls_sub_ids]
-                    
-                    cls_submitted_lines = []
-                    for s in cls_subs:
-                        sub_time_bj = s.submit_time + timedelta(hours=8)
-                        filepath = os.path.join(app.config['UPLOAD_FOLDER'], s.file_name)
-                        file_exists = os.path.exists(filepath)
-                        
-                        if sub_time_bj > assignment.deadline:
-                            late_tag = " (补交)"
-                        elif not file_exists:
-                            late_tag = " (已清理)" if s.is_cleared else " (文件丢失)"
-                        else:
-                            late_tag = ""
-                            
-                        cls_submitted_lines.append(f"{s.student_id}-{s.student_name}{late_tag}")
-                    
-                    cls_list_content = f"【{assignment.title}】- {cls}班\n\n已交名单({len(cls_subs)}人):\n" + "\n".join(cls_submitted_lines)
-                    cls_list_content += f"\n\n未交名单({len(cls_not_sub)}人):\n" + "\n".join(cls_not_sub)
-                    
-                    zf.writestr(f"{folder}/名单汇总_{folder}.txt", cls_list_content.encode('utf-8'))
-                    
-                    for sub in cls_subs:
-                        filepath = os.path.join(app.config['UPLOAD_FOLDER'], sub.file_name)
-                        if os.path.exists(filepath):
-                            name = sub.download_name(assignment, students_by_id[sub.student_id])
-                            zf.write(filepath, f"{folder}/{name}")
-
-        safe_class = assignment.class_name.replace('/', '_').replace('\\', '_')
-        safe_title = assignment.title.replace('/', '_').replace('\\', '_')
-        download_name = f"{safe_class}_{safe_title}_打包.zip"
-        
-        @after_this_request
-        def remove_file(response):
-            try:
-                os.remove(temp_zip_path)
-            except Exception:
-                pass
-            return response
-
-        return send_file(temp_zip_path, as_attachment=True, download_name=download_name)
-
-    except Exception as e:
-        if os.path.exists(temp_zip_path):
-            os.remove(temp_zip_path)
-        flash(f'打包下载失败: {str(e)}', 'error')
-        return redirect(request.referrer or url_for('index'))
-# ==========================================
+        snapshot = {(s.id, s.file_name, s.is_cleared) for s in subs}
+        complete = build_archive(archive, assignment, subs)
+        archive.seek(0)
+        name = f"{filename_part(assignment.class_name)}_{filename_part(assignment.title)}_打包.zip"
+        response = send_file(archive, mimetype='application/zip', as_attachment=True, download_name=name)
+        db.session.execute(db.text("BEGIN IMMEDIATE"))
+        latest = set(db.session.query(Submission.id, Submission.file_name, Submission.is_cleared)
+                     .filter_by(assignment_id=assignment_id))
+        if latest == snapshot:
+            assignment.last_download_count = len(subs) if complete else 0
+        db.session.commit()
+        return response
+    except Exception:
+        archive.close()
+        db.session.rollback()
+        app.logger.exception('打包失败')
+        flash('打包失败，请稍后重试。', 'error')
+        return redirect(url_for(current_user.role))
 
 with app.app_context():
-    db.create_all()
-    
-    db_path = os.path.join(DATA_DIR, 'database.db')
-    if os.path.exists(db_path):
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-        
-        cursor.execute("PRAGMA table_info(user)")
-        user_columns = [col[1] for col in cursor.fetchall()]
-        if 'class_name' not in user_columns:
-            cursor.execute("ALTER TABLE user ADD COLUMN class_name VARCHAR(50) DEFAULT '默认班级'")
-        if 'major' not in user_columns:
-            cursor.execute("ALTER TABLE user ADD COLUMN major VARCHAR(100)")
-        if 'email' not in user_columns:
-            cursor.execute("ALTER TABLE user ADD COLUMN email VARCHAR(100)")
-        if 'known_fingerprints' not in user_columns:
-            cursor.execute("ALTER TABLE user ADD COLUMN known_fingerprints VARCHAR(255)")
-        conn.commit()
-            
-        cursor.execute("PRAGMA table_info(assignment)")
-        assign_columns = [col[1] for col in cursor.fetchall()]
-        if 'class_name' not in assign_columns:
-            cursor.execute("ALTER TABLE assignment ADD COLUMN class_name VARCHAR(50) DEFAULT '全部班级'")
-        if 'is_forced_closed' not in assign_columns:
-            cursor.execute("ALTER TABLE assignment ADD COLUMN is_forced_closed BOOLEAN DEFAULT 0")
-        if 'is_archived' not in assign_columns:
-            cursor.execute("ALTER TABLE assignment ADD COLUMN is_archived BOOLEAN DEFAULT 0")
-        if 'publish_time' not in assign_columns:
-            cursor.execute("ALTER TABLE assignment ADD COLUMN publish_time DATETIME")
-            cursor.execute("UPDATE assignment SET publish_time = CURRENT_TIMESTAMP WHERE publish_time IS NULL")
-        if 'upload_limit_mb' not in assign_columns:
-            cursor.execute("ALTER TABLE assignment ADD COLUMN upload_limit_mb INTEGER NOT NULL DEFAULT 20")
-        if 'use_major_filename' not in assign_columns:
-            cursor.execute("ALTER TABLE assignment ADD COLUMN use_major_filename BOOLEAN DEFAULT 0")
-        if 'check_keyword' not in assign_columns:
-            cursor.execute("ALTER TABLE assignment ADD COLUMN check_keyword VARCHAR(50)")
-        if 'materials' not in assign_columns:
-            cursor.execute("ALTER TABLE assignment ADD COLUMN materials TEXT")
-        if 'reminder_sent' not in assign_columns:
-            cursor.execute("ALTER TABLE assignment ADD COLUMN reminder_sent BOOLEAN DEFAULT 0")
-        conn.commit()
-
-        cursor.execute("PRAGMA table_info(submission)")
-        sub_columns = [col[1] for col in cursor.fetchall()]
-        if 'is_cleared' not in sub_columns:
-            cursor.execute("ALTER TABLE submission ADD COLUMN is_cleared BOOLEAN DEFAULT 0")
-        conn.commit()
-
-        cursor.execute("PRAGMA table_info(system_config)")
-        sys_columns = [col[1] for col in cursor.fetchall()]
-        if sys_columns: 
-            if 'start_time' not in sys_columns:
-                cursor.execute("ALTER TABLE system_config ADD COLUMN start_time DATETIME")
-            if 'end_time' not in sys_columns:
-                cursor.execute("ALTER TABLE system_config ADD COLUMN end_time DATETIME")
-        conn.commit()
-            
-        conn.close()
-
-    if not User.query.filter_by(username='admin').first():
-        db.session.add(User(username='admin', password_hash=generate_password_hash('admin123'), role='admin', name='超级管理员', class_name='系统'))
-        db.session.commit()
-    
-    if not SystemConfig.query.first():
-        db.session.add(SystemConfig())
-        db.session.commit()
-
+    initialize(DATA_DIR)
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 8080))
     app.run(host='0.0.0.0', port=port, debug=False)

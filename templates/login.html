@@ -20,7 +20,7 @@
     </div>
     {% endif %}
 
-    <form method="POST" action="/login" class="space-y-4" id="login-form">
+    <form method="POST" action="/login" class="space-y-4" id="login-form"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div>
             <label class="block text-sm text-gray-600 mb-1">学号 / 工号</label>
             <input type="text" name="username" required class="w-full border border-gray-300 p-2.5 rounded-lg focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 bg-gray-50 focus:bg-white transition-colors">
@@ -58,6 +58,7 @@
                         <button type="button" id="send-code-btn" onclick="sendEmailCode()" class="bg-blue-100 text-blue-700 font-medium px-3 py-2 rounded-lg hover:bg-blue-200 text-sm whitespace-nowrap min-w-[100px]">获取验证码</button>
                     </div>
                 </div>
+                <input type="password" autocomplete="new-password" id="reset-password" placeholder="新密码（6 到 128 位）" class="w-full border border-gray-300 p-2 rounded-lg text-sm">
                 <div id="reset-msg" class="hidden text-sm p-2 rounded text-center"></div>
                 <button type="button" onclick="verifyEmailCode()" class="w-full bg-blue-600 text-white font-medium py-2 rounded-lg hover:bg-blue-700 transition-colors text-sm shadow-md">
                     验证并重置密码
@@ -148,7 +149,7 @@
 
         fetch('/api/send_email_code', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'X-CSRFToken': '{{ csrf_token() }}', 'Content-Type': 'application/json' },
             body: JSON.stringify({ 
                 student_id: studentId, 
                 student_name: studentName,
@@ -200,8 +201,8 @@
 
         fetch('/api/verify_email_code', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ code: code })
+            headers: { 'X-CSRFToken': '{{ csrf_token() }}', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code, new_password: document.getElementById('reset-password').value })
         })
         .then(res => res.json())
         .then(data => {

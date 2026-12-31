@@ -9,7 +9,7 @@
                 <svg class="w-4 h-4 mr-2 text-blue-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path></svg>
                 发布新作业
             </h3>
-            <form method="POST" enctype="multipart/form-data" class="space-y-3">
+            <form method="POST" enctype="multipart/form-data" class="space-y-3"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="hidden" name="create_assignment" value="1">
                 <div>
                     <label class="block text-xs font-medium text-gray-700 mb-1">作业名称</label>
@@ -92,10 +92,10 @@
                         {% if a.materials %}
                         <div class="flex flex-wrap gap-1.5 mt-2 bg-purple-50/50 p-1.5 rounded border border-purple-100 w-fit">
                             <span class="text-[10px] text-purple-700 font-bold py-0.5">已传材料:</span>
-                            {% for mat in a.materials.split(',') %}
+                            {% for mat in a.material_names %}
                             <span class="inline-flex items-center px-1.5 py-0.5 bg-white border border-purple-200 rounded text-[10px] text-gray-700 font-medium">
                                 {{ mat.split('_', 2)[-1] if mat.startswith('mat_') else mat }}
-                                <a href="/admin/delete_material/{{ a.id }}/{{ mat }}" onclick="return confirm('确定删除该文件吗？')" class="ml-1 text-gray-400 hover:text-red-600 font-bold" title="删除该文件">&times;</a>
+                                <form method="POST" action="/admin/delete_material/{{ a.id }}/{{ mat|urlencode }}" class="contents"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" onclick="return confirm('确定删除该文件吗？')" class="ml-1 text-gray-400 hover:text-red-600 font-bold" title="删除该文件">&times;</button></form>
                             </span>
                             {% endfor %}
                         </div>
@@ -110,7 +110,7 @@
                         <div class="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs font-medium mt-3 bg-white p-2 rounded-lg border border-gray-200 shadow-sm w-fit">
                             {% include '_edit_naming.html' %}
                             {% include '_upload_limit.html' %}
-                            <form method="POST" action="/admin/update_deadline/{{ a.id }}" class="inline-flex items-center space-x-1 border-r border-gray-200 pr-3">
+                            <form method="POST" action="/admin/update_deadline/{{ a.id }}" class="inline-flex items-center space-x-1 border-r border-gray-200 pr-3"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                                 <input type="datetime-local" name="new_deadline" required 
                                        value="{{ a.deadline.strftime('%Y-%m-%dT%H:%M') }}"
                                        class="text-[11px] bg-transparent border-none outline-none p-0 cursor-pointer text-gray-600 min-deadline-input w-32">
@@ -118,22 +118,22 @@
                             </form>
                             
                             {% if a.is_forced_closed %}
-                                <a href="/admin/cancel_force_close/{{ a.id }}" onclick="return confirm('确定解除强制截止吗？')" class="text-green-600 hover:underline border-r border-gray-200 pr-3">解除截止</a>
+                                <form method="POST" action="/admin/cancel_force_close/{{ a.id }}" class="contents"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" onclick="return confirm('确定解除强制截止吗？')" class="text-green-600 hover:underline border-r border-gray-200 pr-3">解除截止</button></form>
                             {% else %}
-                                <a href="/admin/force_close/{{ a.id }}" onclick="return confirm('确定强制截止该作业吗？')" class="text-red-500 hover:underline border-r border-gray-200 pr-3">强制截止</a>
+                                <form method="POST" action="/admin/force_close/{{ a.id }}" class="contents"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" onclick="return confirm('确定强制截止该作业吗？')" class="text-red-500 hover:underline border-r border-gray-200 pr-3">强制截止</button></form>
                             {% endif %}
 
                             <a href="javascript:void(0)" data-id="{{ a.id }}" onclick="uploadMaterial(this)" class="text-emerald-600 hover:underline border-r border-gray-200 pr-3">补传材料</a>
                             
-                            <a href="/admin/clear_files/{{ a.id }}" onclick="return confirm('确定清空文件吗？(保留名单)')" class="text-purple-600 hover:underline border-r border-gray-200 pr-3">清空文件</a>
-                            <a href="/admin/delete_assignment/{{ a.id }}" onclick="return confirm('确定彻底删除作业吗？')" class="text-red-500 hover:underline">删除作业</a>
+                            <form method="POST" action="/admin/clear_files/{{ a.id }}" class="contents"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" onclick="return confirm('确定清空文件吗？(保留名单)')" class="text-purple-600 hover:underline border-r border-gray-200 pr-3">清空文件</button></form>
+                            <form method="POST" action="/admin/delete_assignment/{{ a.id }}" class="contents"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" onclick="return confirm('确定彻底删除作业吗？')" class="text-red-500 hover:underline">删除作业</button></form>
                         </div>
                     </div>
                     
-                    <a href="/download_zip/{{ a.id }}" class="bg-gray-900 text-white px-5 py-2.5 rounded-xl text-sm font-medium hover:bg-black transition-colors flex justify-center items-center shadow-md shadow-gray-900/10 w-full lg:w-auto mt-2 lg:mt-0">
+                    <form method="POST" action="/download_zip/{{ a.id }}" class="contents"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" class="bg-gray-900 text-white px-5 py-2.5 rounded-xl text-sm font-medium hover:bg-black transition-colors flex justify-center items-center shadow-md shadow-gray-900/10 w-full lg:w-auto mt-2 lg:mt-0">
                         <svg class="w-4 h-4 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path></svg>
                         打包下载作业与名单
-                    </a>
+                    </button></form>
                 </div>
 
                 <div class="grid grid-cols-1 md:grid-cols-2 text-sm">
@@ -153,7 +153,7 @@
                                 </div>
                                 <div class="flex items-center space-x-1.5 flex-shrink-0">
                                     {% if sub.file_exists %}
-                                        <a href="/download/{{ sub.file_name }}" class="text-blue-600 hover:text-blue-800 hover:underline text-[11px] sm:text-xs font-medium bg-white px-1.5 sm:px-2 py-1 rounded border border-gray-200">下载</a>
+                                        <a href="{{ url_for('download_file', filename=sub.file_name) }}" class="text-blue-600 hover:text-blue-800 hover:underline text-[11px] sm:text-xs font-medium bg-white px-1.5 sm:px-2 py-1 rounded border border-gray-200">下载</a>
                                     {% else %}
                                         {% if sub.is_cleared %}
                                             <span title="管理员已主动清理了物理文件" class="text-gray-400 text-[11px] italic bg-white px-1.5 py-1 rounded border border-gray-200 cursor-not-allowed">已清理</span>
@@ -161,7 +161,7 @@
                                             <span title="异常：服务器文件丢失" class="text-red-500 text-[11px] font-bold bg-red-50 px-1.5 py-1 rounded border border-red-200 cursor-not-allowed">异常丢失</span>
                                         {% endif %}
                                     {% endif %}
-                                    <a href="/admin/delete_submission/{{ sub.id }}" onclick="return confirm('确定删除 {{ sub.student_name }} 的提交吗？')" class="text-red-500 hover:text-red-700 bg-white px-1.5 sm:px-2 py-1 rounded border border-red-200 text-[11px] sm:text-xs font-medium">删除</a>
+                                    <form method="POST" action="/admin/delete_submission/{{ sub.id }}" class="contents"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button type="submit" onclick="return confirm('确定删除该学生的提交吗？')" class="text-red-500 hover:text-red-700 bg-white px-1.5 sm:px-2 py-1 rounded border border-red-200 text-[11px] sm:text-xs font-medium">删除</button></form>
                                 </div>
                             </li>
                             {% else %}
@@ -220,6 +220,7 @@
                 btn.style.pointerEvents = "none";
                 fetch(`/admin/upload_materials/${assignmentId}`, {
                     method: 'POST',
+                    headers: { 'X-CSRFToken': '{{ csrf_token() }}', 'Accept': 'application/json' },
                     body: formData
                 }).then(res => {
                     if (res.ok) {

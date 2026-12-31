@@ -1,7 +1,7 @@
 {% if a is defined %}
 <details>
     <summary class="cursor-pointer text-indigo-600">上传上限 · {{ a.upload_limit_mb }} MB</summary>
-    <form method="POST" action="{{ url_for('update_upload_limit', assignment_id=a.id) }}" class="mt-2 flex items-end gap-2">
+    <form method="POST" action="{{ url_for('update_upload_limit', assignment_id=a.id) }}" class="mt-2 flex items-end gap-2"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 {% endif %}
         <label class="block text-xs font-medium text-gray-700">
             单个文件上限（MB）

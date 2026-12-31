@@ -5,3 +5,4 @@ Werkzeug
 gunicorn
 requests
 openpyxl
+Flask-WTF>=1.2
