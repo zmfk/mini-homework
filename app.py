@@ -726,6 +726,7 @@ def admin():
         student_data = request.form.get('student_data')
         include_major = request.form.get('include_major') == '1'
         updated_count = 0
+        major_count = 0
         lines = student_data.splitlines()
         count = 0
         invalid_count = 0 
@@ -735,20 +736,28 @@ def admin():
             if not line_str or '学号' in line_str or '姓名' in line_str:
                 continue
             
-            line_str = line_str.replace('\t', ' ').replace(',', ' ').replace('，', ' ')
-            parts = line_str.split()
-            
-            if include_major and re.search(r'[\t,，]', line):
-                parts = [field.strip() for field in re.split(r'[\t,，]', line)]
-            if include_major and (len(parts) < 4 or not all(parts[:4]) or '@' in parts[3] or parts[3].isdigit()):
+            if '\t' in line:
+                parts = [field.strip() for field in line.split('\t')]
+            elif re.search(r'[,，]', line):
+                parts = [field.strip() for field in re.split(r'[,，]', line)]
+            else:
+                parts = line_str.split()
+
+            # 旧名单第 4 列是邮箱或 QQ，第 5 列可为角色。
+            fourth = parts[3] if len(parts) >= 4 else ''
+            fifth = parts[4] if len(parts) >= 5 else ''
+            has_major = include_major or (
+                '@' not in fourth and not fourth.isdigit() and ('@' in fifth or fifth.isdigit())
+            )
+            if has_major and (not fourth or '@' in fourth or fourth.isdigit() or not all(parts[:3])):
                 invalid_count += 1
                 continue
             if len(parts) >= 2:
-                major = parts.pop(3) if include_major else None
+                major = parts.pop(3) if has_major else None
                 username = parts[0].strip()
                 name = parts[1].strip()
                 
-                if not username.isdigit():
+                if not username.isdigit() or not name:
                     invalid_count += 1
                     continue
 
@@ -761,6 +770,11 @@ def admin():
 
                 if email and email.isdigit():
                     email = f"{email}@qq.com"
+                elif email and '@' not in email:
+                    invalid_count += 1
+                    continue
+                if major:
+                    major_count += 1
 
                 existing_user = User.query.filter_by(username=username).first()
                 if not existing_user:
@@ -784,10 +798,10 @@ def admin():
                     if role != 'student': existing_user.role = role
         db.session.commit()
         
-        if invalid_count > 0:
-            flash(f'新增 {count} 人，更新 {updated_count} 人。另有 {invalid_count} 行因格式错误被跳过。', 'success')
-        else:
-            flash(f'新增 {count} 人，更新 {updated_count} 人。', 'success')
+        summary = f'新增 {count} 人，更新 {updated_count} 人，其中写入专业 {major_count} 人。'
+        if invalid_count:
+            summary += f'跳过 {invalid_count} 行，请检查列顺序。仅提供专业时请勾选“第 4 列为专业”。'
+        flash(summary, 'success' if count or updated_count else 'error')
 
     if request.method == 'POST' and 'change_password' in request.form:
         user = User.query.get(request.form.get('user_id'))
