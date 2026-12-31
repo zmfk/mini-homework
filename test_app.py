@@ -13,6 +13,8 @@ from unittest.mock import patch
 from sqlalchemy import event
 from werkzeug.security import check_password_hash
 
+import reminders
+
 workspace = tempfile.TemporaryDirectory()
 with patch.dict(os.environ, HOMEWORK_DATA_DIR=workspace.name, HOMEWORK_SQLITE_JOURNAL="DELETE"):
     import app as web
@@ -58,6 +60,8 @@ class Homework(unittest.TestCase):
             PA_TOKEN="",
             GMAIL_USER="n@example.org",
             GMAIL_PASS="test",
+            HOMEWORK_REMINDER_THREAD="0",
+            HOMEWORK_REMINDER_POLL="1",
             HOMEWORK_SQLITE_JOURNAL="DELETE",
         )
         self.env.start()
@@ -366,6 +370,108 @@ class Homework(unittest.TestCase):
             os.environ.pop("HOMEWORK_REMINDER_THREAD", None)
             self.assertEqual(app.test_client().get("/login").status_code, 200)
             thread.assert_not_called()
+
+    @patch("reminders.smtplib.SMTP_SSL")
+    def test_uptimerobot_redirect_and_throttle(self, smtp):
+        c = app.test_client()
+        ua = {"User-Agent": "Mozilla/5.0 (compatible; UptimeRobot/2.0; http://www.uptimerobot.com/)"}
+        with patch("reminders.check_and_send_reminders", wraps=reminders.check_and_send_reminders) as run:
+            self.assertEqual(c.head("/", headers=ua, follow_redirects=True).status_code, 200)
+            self.assertEqual(c.get("/", headers=ua, follow_redirects=True).status_code, 200)
+            self.assertEqual(c.head("/login", headers=ua).status_code, 200)
+            run.assert_called_once()
+        smtp.assert_called_once()
+        smtp.return_value.login.assert_called_once()
+        self.assertEqual(smtp.return_value.sendmail.call_count, 2)
+        smtp.return_value.close.assert_called_once()
+
+    def test_uptimerobot_batches(self):
+        c = app.test_client()
+        with (
+            patch("reminders.BATCH_SIZE", 1),
+            patch("reminders.time.time", return_value=5000) as clock,
+            patch("reminders.send_aggregated_reminder_email", return_value=True) as send,
+        ):
+            c.get("/", follow_redirects=True)
+            self.assertEqual(send.call_count, 1)
+            clock.return_value += 30
+            c.head("/")
+            self.assertEqual(send.call_count, 1)
+            clock.return_value += 270
+            c.get("/login", headers={"User-Agent": "UptimeRobot/2.0"})
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(
+                {call.args[0] for call in send.call_args_list}, {"3@example.org", "4@example.org"}
+            )
+            self.assertEqual(sorted(len(call.args[2]) for call in send.call_args_list), [1, 2])
+            with app.app_context():
+                self.assertTrue(all(a.reminder_sent for a in Assignment.query.all()))
+
+    def test_uptimerobot_large_class(self):
+        with app.app_context():
+            for n in range(100, 200):
+                db.session.add(
+                    User(
+                        username=str(n),
+                        name="学生",
+                        role="student",
+                        class_name="A",
+                        email=f"{n}@example.org",
+                        password_hash="unused",
+                    )
+                )
+            db.session.commit()
+        c = app.test_client()
+        with (
+            patch("reminders.time.time", return_value=5000) as clock,
+            patch("reminders.send_aggregated_reminder_email", return_value=True) as send,
+        ):
+            for _ in range(13):
+                before = send.call_count
+                c.head("/", follow_redirects=True)
+                self.assertLessEqual(send.call_count - before, 10)
+                clock.return_value += 300
+            self.assertEqual(send.call_count, 102)
+            self.assertEqual(len({call.args[0] for call in send.call_args_list}), 102)
+            with app.app_context():
+                self.assertTrue(all(a.reminder_sent for a in Assignment.query.all()))
+
+    def test_uptimerobot_retry(self):
+        c = app.test_client()
+        with (
+            patch("reminders.time.time", return_value=5000) as clock,
+            patch("reminders.send_aggregated_reminder_email", side_effect=[False, True, True]) as send,
+        ):
+            c.head("/")
+            clock.return_value += 899
+            c.head("/")
+            self.assertEqual(send.call_count, 2)
+            clock.return_value += 1
+            c.head("/")
+            self.assertEqual(send.call_count, 3)
+            self.assertEqual(send.call_args_list[0].args[0], send.call_args_list[-1].args[0])
+
+    def test_uptimerobot_parallel(self):
+        with (
+            patch("reminders.send_aggregated_reminder_email", return_value=True) as send,
+            ThreadPoolExecutor(4) as pool,
+        ):
+            statuses = list(pool.map(lambda _: app.test_client().head("/").status_code, range(4)))
+            self.assertEqual(statuses, [302] * 4)
+            self.assertEqual(send.call_count, 2)
+
+    def test_uptimerobot_disabled_and_failure(self):
+        c = app.test_client()
+        with patch("app.poll_reminders", side_effect=RuntimeError) as poll:
+            with patch.dict(os.environ, HOMEWORK_REMINDER_POLL="0"):
+                c.head("/")
+            with patch.dict(os.environ, GMAIL_PASS=""):
+                c.head("/")
+            c.get("/login")
+            c.get("/api/submission_count")
+            poll.assert_not_called()
+            with self.assertLogs(app.logger, level="ERROR"):
+                self.assertEqual(c.head("/", follow_redirects=False).status_code, 302)
 
     def test_reminder_command(self):
         runner = app.test_cli_runner()

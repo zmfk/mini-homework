@@ -63,7 +63,7 @@ from models import (
     filename_part,
     get_bj_time,
 )
-from reminders import check_and_send_reminders
+from reminders import check_and_send_reminders, poll_reminders
 
 app = Flask(__name__)
 
@@ -230,10 +230,22 @@ _last_reminder_check = 0
 @app.before_request
 def lazy_check_reminders():
     global _last_reminder_check
-    # PythonAnywhere WSGI does not support background threads.
-    if os.getenv('HOMEWORK_REMINDER_THREAD') != '1':
+    if request.endpoint == 'static' or not (os.getenv('GMAIL_USER') and os.getenv('GMAIL_PASS')):
         return
-    if request.endpoint == 'static' or app.testing or not (os.getenv('GMAIL_USER') and os.getenv('GMAIL_PASS')):
+    if os.getenv('HOMEWORK_REMINDER_THREAD') != '1':
+        # UptimeRobot can follow the homepage redirect to /login. The same
+        # database slot throttles both requests, regardless of the worker.
+        if request.method not in ('HEAD', 'GET') or request.endpoint not in ('index', 'login'):
+            return
+        if request.endpoint == 'login' and request.method == 'GET' and 'uptimerobot' not in request.user_agent.string.lower():
+            return
+        if os.getenv('HOMEWORK_REMINDER_POLL', '1') == '1':
+            try:
+                poll_reminders(app)
+            except Exception:
+                app.logger.exception('截止提醒检查失败，稍后重试')
+        return
+    if app.testing:
         return
         
     current_time = time.time()

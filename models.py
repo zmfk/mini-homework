@@ -132,3 +132,9 @@ class ReminderDelivery(db.Model):
     username = db.Column(db.String(50), primary_key=True)
     claimed_until = db.Column(db.Integer, nullable=False)
     sent = db.Column(db.Boolean, nullable=False, default=False)
+
+
+class ReminderPoll(db.Model):
+    """Shared polling slot, including across WSGI reloads."""
+    id = db.Column(db.Integer, primary_key=True)
+    next_check = db.Column(db.Integer, nullable=False)
